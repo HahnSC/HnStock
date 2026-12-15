@@ -1,0 +1,123 @@
+name: Build macOS Intel
+
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version/tag, for example v0.1.8"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: macOS Intel x86_64
+    runs-on: macos-15-intel
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event_name == 'issue_comment' &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+        (
+          startsWith(github.event.comment.body, '/build macos-intel ') ||
+          startsWith(github.event.comment.body, '/build all ')
+        )
+      )
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+
+      - name: Parse release request
+        id: release
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: bash scripts/parse-release-request.sh macos-intel >> "$GITHUB_OUTPUT"
+
+      - name: Mark comment as accepted
+        if: github.event_name == 'issue_comment'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/react-comment.sh eyes
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Setup Rust stable
+        shell: bash
+        run: |
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Install frontend dependencies
+        shell: bash
+        run: npm ci
+
+      - name: Validate source version matches release tag
+        shell: bash
+        run: node scripts/version.mjs check "${{ steps.release.outputs.version }}"
+
+      - name: Run frontend checks
+        shell: bash
+        run: npm run check
+
+      - name: Build Tauri application
+        shell: bash
+        run: npm run tauri -- build
+
+      - name: Collect release artifacts
+        shell: bash
+        run: |
+          mkdir -p release-artifacts
+          shopt -s nullglob
+          files=(src-tauri/target/release/bundle/dmg/*.dmg)
+          if [[ ${#files[@]} -eq 0 ]]; then
+            echo "没有找到 macOS DMG 构建产物" >&2
+            exit 1
+          fi
+          cp "${files[@]}" release-artifacts/
+          ls -lh release-artifacts
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: hnstockview-${{ steps.release.outputs.tag }}-macos-intel-x64
+          path: release-artifacts/*
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ steps.release.outputs.tag }}
+          ARTIFACT_DIR: release-artifacts
+          PLATFORM_LABEL: "macOS Intel x86_64"
+        run: bash scripts/publish-release.sh
+
+      - name: Mark comment as successful
+        if: success() && github.event_name == 'issue_comment'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/react-comment.sh rocket
+
+      - name: Mark comment as failed
+        if: failure() && github.event_name == 'issue_comment'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/react-comment.sh confused

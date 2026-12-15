@@ -1,0 +1,31 @@
+{
+  "name": "hnstockview",
+  "private": true,
+  "version": "0.1.7",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "tauri": "tauri",
+    "dev:tauri": "tauri dev",
+    "build:tauri": "bash scripts/build-tauri.sh",
+    "install:app": "bash scripts/install-macos.sh",
+    "install:app:build": "bash scripts/install-macos.sh --build",
+    "open:app": "bash scripts/install-macos.sh --open-only",
+    "version:check": "node scripts/version.mjs check",
+    "version:set": "node scripts/version.mjs set"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "2.13.0",
+    "lightweight-charts": "5.3.0"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "7.3.3",
+    "@tauri-apps/cli": "2.13.0",
+    "svelte": "5.60.1",
+    "svelte-check": "4.7.9",
+    "typescript": "6.0.3",
+    "vite": "8.4.1"
+  }
+}
