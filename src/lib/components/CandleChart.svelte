@@ -8,7 +8,10 @@
     LineStyle,
     createChart,
     createSeriesMarkers,
+    type AutoscaleInfo,
+    type CreatePriceLineOptions,
     type IChartApi,
+    type IPriceLine,
     type ISeriesApi,
     type SeriesMarker,
     type SeriesMarkerBarPosition,
@@ -29,6 +32,8 @@
   export let statusText = '';
   export let orderBook: OrderBookSnapshot | null = null;
   export let multiDayVolume = false;
+  export let showSessionOpenLine = false;
+  export let showPreviousCloseLine = false;
 
   type ChartTime = string | UTCTimestamp;
   type MarkerPlugin = {
@@ -56,8 +61,15 @@
   let askBookGeometry: BookGeometry | null = null;
   let bookLayoutFrame = 0;
   let showVolumeAverage = false;
+  let sessionOpenPriceLine: IPriceLine | undefined;
+  let previousClosePriceLine: IPriceLine | undefined;
+  let axisReferenceOpen: number | null = null;
 
   $: sessionStats = intraday ? buildSessionStats(candles) : null;
+  $: axisReferenceOpen = sessionStats?.open ?? null;
+  $: if (candleSeries) {
+    syncSessionReferenceLines(showSessionOpenLine, showPreviousCloseLine, candles);
+  }
   $: bestBid = orderBook?.bids?.[0] ?? null;
   $: bestAsk = orderBook?.asks?.[0] ?? null;
   $: if (chart && orderBook !== undefined) {
@@ -86,7 +98,8 @@
       },
       rightPriceScale: {
         borderColor: 'rgba(148, 163, 184, 0.18)',
-        scaleMargins: { top: 0.06, bottom: 0.26 }
+        scaleMargins: { top: 0.06, bottom: 0.26 },
+        minimumWidth: intraday ? 100 : 0
       },
       timeScale: {
         borderColor: 'rgba(148, 163, 184, 0.18)',
@@ -96,7 +109,8 @@
       },
       localization: {
         locale: 'zh-CN',
-        timeFormatter: (time: number | string) => formatChartTime(time)
+        timeFormatter: (time: number | string) => formatChartTime(time),
+        tickmarksPriceFormatter: (prices: number[]) => prices.map((price) => formatAxisPrice(price))
       }
     });
 
@@ -106,7 +120,8 @@
       borderUpColor: '#ef4444',
       borderDownColor: '#22c55e',
       wickUpColor: '#f87171',
-      wickDownColor: '#4ade80'
+      wickDownColor: '#4ade80',
+      autoscaleInfoProvider: (base: () => AutoscaleInfo | null) => expandAutoscaleForReferences(base)
     });
     volumeSeries = chart.addSeries(HistogramSeries, {
       priceFormat: { type: 'volume' },
@@ -289,20 +304,8 @@
       askBookGeometry = null;
       return;
     }
-    const logicalWidth = Math.max(visibleRange.to - visibleRange.from, 1e-6);
-    const pixelsPerBar = paneWidth / logicalWidth;
-    const latestIndex = candles.length - 1;
-    const latestCenterX = (latestIndex - visibleRange.from) * pixelsPerBar;
-    if (latestCenterX < -pixelsPerBar || latestCenterX > paneWidth + pixelsPerBar * 0.5) {
-      bidBookGeometry = null;
-      askBookGeometry = null;
-      return;
-    }
-    let x = latestCenterX + pixelsPerBar * 0.45;
-    const width = Math.min(Math.max(118, pixelsPerBar * 2), 146, plotRight * 0.24);
-    if (x + width + 4 > plotRight) {
-      x = plotRight - width - 4;
-    }
+    const width = Math.min(Math.max(118, plotRight * 0.24), 146);
+    const x = plotRight - width - 4;
     if (!Number.isFinite(x) || !Number.isFinite(width) || width < 100 || x < 0) {
       bidBookGeometry = null;
       askBookGeometry = null;
@@ -326,6 +329,100 @@
   function bookTitle(side: '买' | '卖', price: number, volume: number, count: number | null): string {
     const countText = count === null ? '订单数不可用' : `${count} 笔订单`;
     return `${side}一 ${formatPrice(price)}，挂单 ${formatAmount(volume)}股，${countText}，更新于 ${formatTime(orderBook?.time_ms ?? 0)}`;
+  }
+
+  function expandAutoscaleForReferences(base: () => AutoscaleInfo | null): AutoscaleInfo | null {
+    const result = base();
+    if (!result?.priceRange || !intraday) return result;
+    const reference = buildSessionReference(candles);
+    if (!reference) return result;
+    const prices: number[] = [];
+    if (showSessionOpenLine) prices.push(reference.open);
+    if (showPreviousCloseLine && reference.previousClose !== null) prices.push(reference.previousClose);
+    if (!prices.length) return result;
+    return {
+      ...result,
+      priceRange: {
+        minValue: Math.min(result.priceRange.minValue, ...prices),
+        maxValue: Math.max(result.priceRange.maxValue, ...prices)
+      }
+    };
+  }
+
+  function syncSessionReferenceLines(showOpen: boolean, showPreviousClose: boolean, items: Candle[]) {
+    const reference = intraday ? buildSessionReference(items) : null;
+    sessionOpenPriceLine = syncPriceLine(
+      sessionOpenPriceLine,
+      showOpen ? reference?.open ?? null : null,
+      {
+        color: '#38bdf8',
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        axisLabelVisible: true,
+        title: '开盘',
+        axisLabelColor: '#0e7490',
+        axisLabelTextColor: '#e0f2fe',
+        hitTestTolerance: 4
+      }
+    );
+    previousClosePriceLine = syncPriceLine(
+      previousClosePriceLine,
+      showPreviousClose ? reference?.previousClose ?? null : null,
+      {
+        color: '#fbbf24',
+        lineWidth: 1,
+        lineStyle: LineStyle.Dotted,
+        axisLabelVisible: true,
+        title: '昨收',
+        axisLabelColor: '#92400e',
+        axisLabelTextColor: '#fff7ed',
+        hitTestTolerance: 4
+      }
+    );
+  }
+
+  function syncPriceLine(
+    line: IPriceLine | undefined,
+    price: number | null,
+    options: Omit<CreatePriceLineOptions, 'price'>
+  ): IPriceLine | undefined {
+    if (!candleSeries) return undefined;
+    if (price === null || !(price > 0)) {
+      if (line) candleSeries.removePriceLine(line);
+      return undefined;
+    }
+    if (!line) {
+      return candleSeries.createPriceLine({ ...options, price });
+    }
+    line.applyOptions({ ...options, price });
+    return line;
+  }
+
+  function buildSessionReference(items: Candle[]): { open: number; previousClose: number | null } | null {
+    const latest = items.at(-1);
+    if (!latest) return null;
+    const latestDate = candleDateKey(latest);
+    const firstIndex = items.findIndex((item) => candleDateKey(item) === latestDate);
+    if (firstIndex < 0) return null;
+    const first = items[firstIndex]!;
+    if (!(first.open > 0)) return null;
+    const prior = firstIndex > 0 ? items[firstIndex - 1] : null;
+    const previousClose = prior && prior.close > 0
+      ? prior.close
+      : first.last_close && first.last_close > 0
+        ? first.last_close
+        : null;
+    return {
+      open: first.open,
+      previousClose
+    };
+  }
+
+  function formatAxisPrice(price: number): string {
+    const base = formatPrice(price);
+    if (!intraday || !(axisReferenceOpen && axisReferenceOpen > 0)) return base;
+    const pct = ((price - axisReferenceOpen) / axisReferenceOpen) * 100;
+    return `${base}/${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%`;
   }
 
   function buildSessionStats(items: Candle[]): { close: number; open: number; change: number; pct: number } | null {

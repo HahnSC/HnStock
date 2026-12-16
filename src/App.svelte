@@ -97,6 +97,8 @@
     '5m:channel': true,
     '5m:fibonacci': true,
     '5m:pa': true,
+    '5m:session-open': true,
+    '5m:prev-close': true,
     'd:ma': false,
     'd:bollinger': false,
     'd:donchian': false,
@@ -798,6 +800,8 @@
           statusText={intradayCountdown}
           orderBook={liveOrderBook}
           multiDayVolume={true}
+          showSessionOpenLine={overlayToggles['5m:session-open'] ?? false}
+          showPreviousCloseLine={overlayToggles['5m:prev-close'] ?? false}
         />
         {#if orderBookError}
           <div class="inline-warning">{orderBookError}</div>
@@ -847,6 +851,11 @@
           <button type="button" class:active={overlayToggles['5m:fibonacci']} on:click={() => toggleOverlay('5m:fibonacci')}>斐波那契</button>
           <button type="button" class:active={overlayToggles['5m:pa']} on:click={() => toggleOverlay('5m:pa')}>PA标注</button>
           <PriceActionHelp />
+        </div>
+        <div class="overlay-control-row">
+          <span>参考线</span>
+          <button type="button" class:active={overlayToggles['5m:session-open']} on:click={() => toggleOverlay('5m:session-open')}>开盘价</button>
+          <button type="button" class:active={overlayToggles['5m:prev-close']} on:click={() => toggleOverlay('5m:prev-close')}>昨收价</button>
         </div>
         <h4>证据</h4>
         <ul>{#each analysis.intraday.evidence as item}<li>{item}</li>{/each}</ul>
