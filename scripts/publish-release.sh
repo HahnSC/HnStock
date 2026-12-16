@@ -50,7 +50,7 @@ resolve_tag_commit() {
 existing_sha="$(resolve_tag_commit || true)"
 if [[ -n "$existing_sha" ]]; then
   if [[ "$existing_sha" != "$commit_sha" ]]; then
-    echo "错误：tag $tag 已存在，但指向 $existing_sha，不是当前提交 $commit_sha。不会覆盖已有 tag。" >&2
+    echo "错误：tag ${tag} 已存在，但指向 ${existing_sha}，不是当前提交 ${commit_sha}。不会覆盖已有 tag。" >&2
     exit 1
   fi
   echo "tag $tag 已存在且指向当前提交"
