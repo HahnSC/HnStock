@@ -4,6 +4,7 @@ use serde_json::Value;
 use std::sync::Arc;
 
 use crate::auth::AuthManager;
+use crate::market::rest_autype;
 use crate::models::Candle;
 
 const API_BASE: &str = "https://webapi.futunn.com";
@@ -119,7 +120,7 @@ impl FutuClient {
             &[
                 ("end", end),
                 ("ktype", ktype.to_string()),
-                ("autype", "1".to_string()),
+                ("autype", rest_autype(symbol).to_string()),
                 ("num", num.to_string()),
             ],
         )
@@ -139,7 +140,7 @@ impl FutuClient {
             &[
                 ("end", end),
                 ("ktype", ktype.to_string()),
-                ("autype", "1".to_string()),
+                ("autype", rest_autype(symbol).to_string()),
                 ("num", num.to_string()),
             ],
         )
@@ -153,7 +154,7 @@ impl FutuClient {
             &[
                 ("num", num.to_string()),
                 ("ktype", ktype.to_string()),
-                ("autype", "1".to_string()),
+                ("autype", rest_autype(symbol).to_string()),
             ],
         )
         .await
@@ -196,6 +197,14 @@ pub fn normalize_symbol(input: &str) -> String {
         return trimmed;
     }
 
+    let compact = trimmed
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect::<String>();
+    if is_forex_pair_code(&compact) {
+        return format!("FX.{}", compact);
+    }
+
     let digits = first_digit_run(&trimmed, 6);
     if let Some(code) = digits {
         let has_sh_hint =
@@ -227,6 +236,19 @@ fn is_market_prefix(value: &str) -> bool {
         value,
         "HK" | "US" | "SH" | "SZ" | "BJ" | "SG" | "JP" | "BMS" | "KR" | "FX" | "CC"
     )
+}
+
+fn is_forex_pair_code(value: &str) -> bool {
+    if value.len() != 6 || !value.chars().all(|ch| ch.is_ascii_alphabetic()) {
+        return false;
+    }
+    const CURRENCIES: &[&str] = &[
+        "XAU", "XAG", "XPT", "XPD", "USD", "EUR", "JPY", "GBP", "CHF", "CAD", "AUD", "NZD", "CNH",
+        "CNY", "HKD", "SGD", "SEK", "NOK", "DKK", "MXN", "ZAR", "TRY", "INR", "KRW", "TWD", "THB",
+        "IDR", "MYR", "PHP", "VND", "PLN", "HUF", "CZK", "ILS", "RUB", "BRL",
+    ];
+    let (base, quote) = value.split_at(3);
+    CURRENCIES.contains(&base) && CURRENCIES.contains(&quote) && base != quote
 }
 
 fn first_digit_run(value: &str, len: usize) -> Option<String> {
@@ -289,6 +311,16 @@ mod tests {
     }
 
     #[test]
+    fn normalizes_forex_and_precious_metal_symbols() {
+        assert_eq!(normalize_symbol("XAUUSD"), "FX.XAUUSD");
+        assert_eq!(normalize_symbol("xau/usd"), "FX.XAUUSD");
+        assert_eq!(normalize_symbol("EURUSD"), "FX.EURUSD");
+        assert_eq!(normalize_symbol("USDXAU"), "FX.USDXAU");
+        assert_eq!(normalize_symbol("xauusd.fx"), "FX.XAUUSD");
+        assert_eq!(normalize_symbol("FX.USDCNH"), "FX.USDCNH");
+    }
+
+    #[test]
     fn parses_current_kline_price_field_names() {
         let value = serde_json::json!({
             "data": {
@@ -309,5 +341,89 @@ mod tests {
         assert_eq!(candles.len(), 1);
         assert_eq!(candles[0].open, 1.1);
         assert_eq!(candles[0].close, 1.15);
+    }
+
+    #[tokio::test]
+    #[ignore = "live Futu API test; requires a locally authorized OAuth token"]
+    async fn live_multi_timeframe_ktypes_return_data() {
+        use std::sync::Arc;
+
+        let http = reqwest::Client::new();
+        let auth = Arc::new(
+            crate::auth::AuthManager::new(http.clone(), &std::env::temp_dir())
+                .expect("auth manager"),
+        );
+        let client = super::FutuClient::new(http, auth);
+        for (ktype, label) in [
+            (101, "1s"),
+            (10, "3m"),
+            (26, "10m"),
+            (14, "120m"),
+            (29, "180m"),
+            (15, "240m"),
+            (11, "1Q"),
+            (5, "1Y"),
+        ] {
+            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+            let value = client
+                .cur_kline("SH.588170", ktype, 3)
+                .await
+                .unwrap_or_else(|error| panic!("{label} cur-kline failed: {error}"));
+            let candles = super::parse_candles(&value);
+            assert!(
+                !candles.is_empty(),
+                "{label} ktype={ktype} should return recent candles"
+            );
+            assert!(
+                candles
+                    .windows(2)
+                    .all(|pair| pair[0].time_key < pair[1].time_key),
+                "{label} candles should be unique and sorted"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "live Futu API test; requires a locally authorized OAuth token"]
+    async fn live_fx_xauusd_rest_endpoints_return_unadjusted_klines() {
+        use std::sync::Arc;
+
+        let http = reqwest::Client::new();
+        let auth = Arc::new(
+            crate::auth::AuthManager::new(http.clone(), &std::env::temp_dir())
+                .expect("auth manager"),
+        );
+        let client = super::FutuClient::new(http, auth);
+        let minute = client
+            .cur_kline("FX.XAUUSD", 6, 5)
+            .await
+            .expect("FX.XAUUSD 5m cur-kline");
+        let minute_candles = super::parse_candles(&minute);
+        assert!(
+            !minute_candles.is_empty(),
+            "5m kline_list should not be empty"
+        );
+        assert!(minute_candles.iter().all(|candle| {
+            candle.date == crate::market::trading_date_key("FX.XAUUSD", candle.time_key)
+        }));
+
+        let daily = client
+            .history_kline("FX.XAUUSD", 2, 370)
+            .await
+            .expect("FX.XAUUSD daily history-kline");
+        let daily_candles = super::parse_candles(&daily);
+        assert!(
+            !daily_candles.is_empty(),
+            "daily kline_list should not be empty"
+        );
+        assert!(daily_candles.iter().all(|candle| {
+            candle.date == crate::market::trading_date_key("FX.XAUUSD", candle.time_key)
+        }));
+        let quant = crate::quant::analyze_quant_for_symbol("FX.XAUUSD", &daily_candles);
+        assert!(
+            quant.available,
+            "FX daily quant should have enough completed bars"
+        );
+        assert!(!quant.factors.iter().any(|factor| factor.key == "obv_trend"));
     }
 }
