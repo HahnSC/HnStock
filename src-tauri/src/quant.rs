@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 
 use chrono::{DateTime, FixedOffset, Timelike};
 
+use crate::market::{daily_bar_complete, is_forex_symbol, price_digits};
 use crate::models::{
     BacktestSummary, Candle, QuantAnalysis, QuantFactor, QuantSignal, StrategyAssessment,
 };
@@ -36,17 +37,52 @@ struct IndicatorData {
     volume_price_corr20: Series,
 }
 
-pub fn analyze_quant(raw_candles: &[Candle]) -> QuantAnalysis {
-    let candles = completed_daily_candles(raw_candles);
+pub fn analyze_quant_for_symbol(symbol: &str, raw_candles: &[Candle]) -> QuantAnalysis {
+    let forex = is_forex_symbol(symbol);
+    let candles = if forex {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        raw_candles
+            .iter()
+            .filter(|x| {
+                x.close.is_finite()
+                    && x.close > 0.0
+                    && x.high.is_finite()
+                    && x.low.is_finite()
+                    && x.high >= x.low
+                    && daily_bar_complete(symbol, x.date, now_ms)
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    } else {
+        completed_daily_candles(raw_candles)
+    };
+    let completion_note = if forex {
+        "外汇 / 贵金属日线按美东 17:00 收盘确认；当前未收盘日 K 不进入日线量化".to_string()
+    } else {
+        "完整日判定目前按 A 股交易时段处理，跨市场标的需要按当地交易日扩展".to_string()
+    };
+    let price_note = if forex {
+        "因子基于行情源返回价格；外汇 / 贵金属通常没有复权、分红与可靠成交量口径".to_string()
+    } else {
+        "因子基于行情源返回的前复权价格；ETF分红、拆分与净值总回报口径需另行核对".to_string()
+    };
     let mut limitations = vec![
         "日线量化只使用已收盘 K 线；盘中最新变化由分钟层补充".to_string(),
-        "完整日判定目前按 A 股交易时段处理，跨市场标的需要按当地交易日扩展".to_string(),
-        "因子基于行情源返回的前复权价格；ETF分红、拆分与净值总回报口径需另行核对".to_string(),
+        completion_note,
+        price_note,
         "滚动 z-score 是该标的相对自身历史的统计，不代表跨股票排名".to_string(),
         "方向分只使用趋势/动量类因子；波动和反转类因子用于质量、机会与风险评估，不直接等同于多空方向".to_string(),
-        "回撤类因子采用 ETF 适配的非线性机会评分，不能把分值理解为线性收益预测".to_string(),
+        if forex {
+            "回撤类因子采用适合无成交量价格序列的非线性机会评分，不能把分值理解为线性收益预测".to_string()
+        } else {
+            "回撤类因子采用 ETF 适配的非线性机会评分，不能把分值理解为线性收益预测".to_string()
+        },
         "简化回测仅用于检查规则行为，未做参数优化、Walk-forward 或真实撮合".to_string(),
-        "事件触发参考 easy-stock 的完整K线确认思路，因子标准化与反前瞻执行参考 QTrade，但已按单标的ETF重写简化".to_string(),
+        if forex {
+            "事件触发参考 easy-stock 的完整K线确认思路，因子标准化与反前瞻执行参考 QTrade，但已按单标的日线价格序列重写简化".to_string()
+        } else {
+            "事件触发参考 easy-stock 的完整K线确认思路，因子标准化与反前瞻执行参考 QTrade，但已按单标的ETF重写简化".to_string()
+        },
     ];
     if candles.len() < 120 {
         return unavailable_quant(
@@ -62,6 +98,7 @@ pub fn analyze_quant(raw_candles: &[Candle]) -> QuantAnalysis {
         limitations.push("完整日线不足 300 根，52 周高点和长窗口统计的样本较短".to_string());
     }
 
+    let price_precision = price_digits(symbol);
     let ind = build_indicators(&candles);
     let closes = &ind.closes;
     let volumes = &ind.volumes;
@@ -99,6 +136,7 @@ pub fn analyze_quant(raw_candles: &[Candle]) -> QuantAnalysis {
     let pullback60 = close_drawdown_series(closes, 60);
     let pullback60_score = pullback_opportunity_series(&pullback60, closes, &ind.ma60);
 
+    let volume_available = candles.iter().any(|candle| candle.volume > 0.0);
     let mut factors = vec![
         make_factor("mom20", "20日动量", "%", 1.00, &mom20, false),
         make_factor("mom60", "60日动量", "%", 0.45, &mom60, false),
@@ -181,6 +219,15 @@ pub fn analyze_quant(raw_candles: &[Candle]) -> QuantAnalysis {
             false,
         ),
     ];
+    if !volume_available {
+        factors.retain(|factor| {
+            !matches!(
+                factor.key.as_str(),
+                "obv_trend" | "directional_volume" | "vol_contraction" | "vol_price_corr"
+            )
+        });
+        limitations.push("成交量数据不可用或为 0；量能类因子和成交量过滤已自动排除".to_string());
+    }
 
     let total_abs_weight = factors
         .iter()
@@ -245,7 +292,7 @@ pub fn analyze_quant(raw_candles: &[Candle]) -> QuantAnalysis {
         latest(&ind.ma120),
     );
     let events = detect_events(&candles, &ind);
-    let strategies = assess_strategies(&candles, &ind);
+    let strategies = assess_strategies(&candles, &ind, volume_available, price_precision);
 
     let confidence = if candles.len() >= 300 && valid_factor_count >= 11 {
         "高"
@@ -257,8 +304,9 @@ pub fn analyze_quant(raw_candles: &[Candle]) -> QuantAnalysis {
     .to_string();
 
     let mut evidence = vec![format!(
-        "日线状态为{}，最新完整收盘价 {:.3}",
-        regime, latest_close
+        "日线状态为{}，最新完整收盘价 {}",
+        regime,
+        instrument_price_text(latest_close, price_precision)
     )];
     let mut impact_factors = factors
         .iter()
@@ -1472,7 +1520,12 @@ fn macd_cross_down(ind: &IndicatorData, index: usize) -> bool {
         && ind.macd_dif[index - 1] >= ind.macd_dea[index - 1]
 }
 
-fn assess_strategies(candles: &[Candle], ind: &IndicatorData) -> Vec<StrategyAssessment> {
+fn assess_strategies(
+    candles: &[Candle],
+    ind: &IndicatorData,
+    volume_available: bool,
+    price_precision: usize,
+) -> Vec<StrategyAssessment> {
     let len = candles.len();
     let index = len - 1;
     let close = ind.closes[index];
@@ -1499,14 +1552,16 @@ fn assess_strategies(candles: &[Candle], ind: &IndicatorData) -> Vec<StrategyAss
     }
     let mut breakout_evidence = vec![format!(
         "20日 Donchian 上轨 {}，10日离场下轨 {}",
-        option_price(ind.prev_high20[index]),
-        option_price(ind.prev_low10[index])
+        option_price(ind.prev_high20[index], price_precision),
+        option_price(ind.prev_low10[index], price_precision)
     )];
     if let Some(volume) = latest(&breakout_volume) {
         breakout_evidence.push(format!("最新完整日量能比 {:.2}x", volume));
         if breakout_entries[index] && volume < 1.2 {
             breakout_strength -= 12.0;
         }
+    } else if !volume_available {
+        breakout_evidence.push("成交量不可用，突破量能确认未参与评分".to_string());
     }
     result.push(StrategyAssessment {
         key: "donchian_breakout".to_string(),
@@ -1555,8 +1610,8 @@ fn assess_strategies(candles: &[Candle], ind: &IndicatorData) -> Vec<StrategyAss
         evidence: vec![format!(
             "RSI14 {:.1}，布林中轨 {} / 下轨 {}",
             latest_rsi,
-            option_price(ind.boll_mid[index]),
-            option_price(ind.boll_lower[index])
+            option_price(ind.boll_mid[index], price_precision),
+            option_price(ind.boll_lower[index], price_precision)
         )],
         risks: vec!["超卖可以继续超卖；下跌行情中均值回归策略回撤可能较大".to_string()],
         backtest: reversion_backtest,
@@ -1598,7 +1653,7 @@ fn assess_strategies(candles: &[Candle], ind: &IndicatorData) -> Vec<StrategyAss
         summary: "SuperTrend(10,3) 翻转作为趋势进出场线，趋势线同时充当移动止损参考".to_string(),
         evidence: vec![format!(
             "趋势线 {}，价格相对趋势线距离 {}",
-            option_price(ind.supertrend_line[index]),
+            option_price(ind.supertrend_line[index], price_precision),
             distance_pct
                 .map(|x| format!("{:+.2}%", x))
                 .unwrap_or_else(|| "--".to_string())
@@ -1644,10 +1699,10 @@ fn assess_strategies(candles: &[Candle], ind: &IndicatorData) -> Vec<StrategyAss
         evidence: vec![format!(
             "Range {}，买入线 {}，卖出线 {}",
             thrust_range[index]
-                .map(|x| format!("{:.3}", x))
+                .map(|value| instrument_price_text(value, price_precision))
                 .unwrap_or_else(|| "--".to_string()),
-            option_price(buy_line),
-            option_price(sell_line)
+            option_price(buy_line, price_precision),
+            option_price(sell_line, price_precision)
         )],
         risks: vec![
             "经典 Dual Thrust 原本偏日内突破，日线收盘适配会牺牲一部分时效性".to_string(),
@@ -1656,7 +1711,7 @@ fn assess_strategies(candles: &[Candle], ind: &IndicatorData) -> Vec<StrategyAss
         backtest: thrust_backtest,
     });
 
-    result.push(assess_pullback(candles, ind));
+    result.push(assess_pullback(candles, ind, volume_available));
     result
 }
 
@@ -1745,7 +1800,11 @@ fn supertrend_signals(ind: &IndicatorData) -> (Vec<bool>, Vec<bool>) {
     (entries, exits)
 }
 
-fn assess_pullback(candles: &[Candle], ind: &IndicatorData) -> StrategyAssessment {
+fn assess_pullback(
+    candles: &[Candle],
+    ind: &IndicatorData,
+    volume_available: bool,
+) -> StrategyAssessment {
     let len = candles.len();
     let index = len - 1;
     let close = ind.closes[index];
@@ -1772,7 +1831,11 @@ fn assess_pullback(candles: &[Candle], ind: &IndicatorData) -> StrategyAssessmen
         volume_ratios[i] = volume_ratio;
         drop_pcts[i] = drop_pct;
         let above_ma60 = ind.ma60[i].is_some_and(|ma60| close_i > ma60);
-        let shrinking = volume_ratio.is_some_and(|ratio| ratio < 0.7);
+        let shrinking = if volume_available {
+            volume_ratio.is_some_and(|ratio| ratio < 0.7)
+        } else {
+            true
+        };
         let deep_entry =
             above_ma60 && shrinking && drop_pct.is_some_and(|drop| (8.0..=25.0).contains(&drop));
         let near_mid =
@@ -1843,8 +1906,15 @@ fn assess_pullback(candles: &[Candle], ind: &IndicatorData) -> StrategyAssessmen
             .map(|x| format!("{:.2}x", x))
             .unwrap_or_else(|| "--".to_string())
     )];
+    if !volume_available {
+        evidence.push("成交量不可用，缩量过滤未参与；当前仅按趋势与价格回踩判断".to_string());
+    }
     if candidate {
-        evidence.push("满足：MA60 上方 + 温和回撤或布林中轨回踩 + 缩量".to_string());
+        evidence.push(if volume_available {
+            "满足：MA60 上方 + 温和回撤或布林中轨回踩 + 缩量".to_string()
+        } else {
+            "满足：MA60 上方 + 温和回撤或布林中轨回踩".to_string()
+        });
     }
     if positions[index] {
         evidence.push("简化规则持仓中，持仓满20个交易日后离场".to_string());
@@ -1854,11 +1924,19 @@ fn assess_pullback(candles: &[Candle], ind: &IndicatorData) -> StrategyAssessmen
     }
     StrategyAssessment {
         key: "pullback_volume".to_string(),
-        label: "缩量回踩观察".to_string(),
+        label: if volume_available {
+            "缩量回踩观察".to_string()
+        } else {
+            "价格回踩观察".to_string()
+        },
         state: state.to_string(),
         direction: direction.to_string(),
         strength: round2(strength),
-        summary: "中期趋势未破坏时，寻找成交量收缩的回踩；参考 QTrade 缩量回调并持有20日的思想，回撤阈值按 ETF 波动调整".to_string(),
+        summary: if volume_available {
+            "中期趋势未破坏时，寻找成交量收缩的回踩；参考 QTrade 缩量回调并持有20日的思想，回撤阈值按 ETF 波动调整".to_string()
+        } else {
+            "中期趋势未破坏时观察价格回踩；该标的成交量不可用，缩量过滤不参与".to_string()
+        },
         evidence,
         risks: vec![
             "回撤阈值从 QTrade 股票参数适配为 ETF 更温和的 8%~25%，未做样本外参数优化".to_string(),
@@ -1985,9 +2063,13 @@ fn max_drawdown(equity: &[f64]) -> f64 {
     worst
 }
 
-fn option_price(value: Option<f64>) -> String {
+fn instrument_price_text(value: f64, digits: usize) -> String {
+    format!("{value:.digits$}")
+}
+
+fn option_price(value: Option<f64>, digits: usize) -> String {
     value
-        .map(|x| format!("{:.3}", x))
+        .map(|x| instrument_price_text(x, digits))
         .unwrap_or_else(|| "--".to_string())
 }
 
@@ -2063,7 +2145,7 @@ mod tests {
     #[test]
     fn quant_analysis_returns_factors_and_strategies() {
         let candles = test_candles(330);
-        let analysis = analyze_quant(&candles);
+        let analysis = analyze_quant_for_symbol("", &candles);
         assert!(analysis.available);
         assert!(analysis.completed_bars >= 300);
         assert!(!analysis.factors.is_empty());
@@ -2081,9 +2163,33 @@ mod tests {
     }
 
     #[test]
+    fn quant_analysis_excludes_volume_factors_when_volume_is_unavailable() {
+        let mut candles = test_candles(330);
+        for candle in &mut candles {
+            candle.volume = 0.0;
+            candle.turnover = 0.0;
+        }
+        let analysis = analyze_quant_for_symbol("FX.XAUUSD", &candles);
+        assert!(analysis.available);
+        assert!(!analysis.factors.iter().any(|factor| matches!(
+            factor.key.as_str(),
+            "obv_trend" | "directional_volume" | "vol_contraction" | "vol_price_corr"
+        )));
+        assert!(analysis
+            .limitations
+            .iter()
+            .any(|item| item.contains("量能类因子")));
+        assert!(analysis
+            .strategies
+            .iter()
+            .any(|strategy| strategy.key == "pullback_volume"
+                && strategy.summary.contains("成交量不可用")));
+    }
+
+    #[test]
     fn quant_analysis_marks_short_history_unavailable() {
         let candles = test_candles(80);
-        let analysis = analyze_quant(&candles);
+        let analysis = analyze_quant_for_symbol("", &candles);
         assert!(!analysis.available);
         assert_eq!(analysis.direction_score, 0.0);
     }
@@ -2104,7 +2210,7 @@ mod tests {
         last.high = 1.21;
         last.low = 0.99;
         last.volume = 3_000_000.0;
-        let analysis = analyze_quant(&candles);
+        let analysis = analyze_quant_for_symbol("", &candles);
         let keys = analysis
             .events
             .iter()
@@ -2129,7 +2235,7 @@ mod tests {
             candle.low = low;
             candle.close = close;
         }
-        let analysis = analyze_quant(&candles);
+        let analysis = analyze_quant_for_symbol("", &candles);
         let keys = analysis
             .events
             .iter()
@@ -2146,7 +2252,7 @@ mod tests {
             candle.time_key = index as i64;
             candle.date = 20200101 + index as i64;
         }
-        let analysis = analyze_quant(&candles);
+        let analysis = analyze_quant_for_symbol("", &candles);
         assert!(
             analysis.direction_score < 0.0,
             "downtrend fixture should be negative: {}",

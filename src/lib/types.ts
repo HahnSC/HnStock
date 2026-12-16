@@ -1,4 +1,27 @@
-export type IntradayPeriod = '1m' | '5m' | '15m';
+export type Timeframe =
+  | '1s'
+  | '5s'
+  | '10s'
+  | '15s'
+  | '30s'
+  | '45s'
+  | '1m'
+  | '3m'
+  | '5m'
+  | '10m'
+  | '15m'
+  | '30m'
+  | '60m'
+  | '120m'
+  | '180m'
+  | '240m'
+  | '1D'
+  | '1W'
+  | '1M'
+  | '1Q'
+  | '1Y';
+
+export type IntradayPeriod = Timeframe;
 
 export interface OrderBookLevel {
   price: number;

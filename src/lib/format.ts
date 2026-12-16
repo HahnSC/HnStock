@@ -12,9 +12,9 @@ export function formatPercent(value: number | null | undefined, digits = 2): str
   return `${value.toFixed(digits)}%`;
 }
 
-export function formatPrice(value: number | null | undefined): string {
+export function formatPrice(value: number | null | undefined, digits = 3): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '--';
-  return value.toFixed(3);
+  return value.toFixed(digits);
 }
 
 export function formatTime(ms: number | null | undefined): string {

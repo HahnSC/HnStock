@@ -1,13 +1,16 @@
 mod analysis;
 mod auth;
 mod futu;
+mod market;
 mod models;
 mod quant;
 mod realtime;
 mod sectorflow;
 mod store;
 
-use analysis::{analyze_capital, analyze_intraday, analyze_monthly, combine_overall};
+use analysis::{
+    analyze_capital, analyze_intraday, analyze_monthly, analyze_period_candles, combine_overall,
+};
 use auth::{now_ms, AuthManager};
 use futu::{normalize_symbol, parse_candles, FutuClient};
 use models::{json_f64, json_i64};
@@ -15,7 +18,7 @@ use models::{
     AnalysisPayload, AuthStatus, Candle, OrderBookLevel, OrderBookSnapshot, SectorFlowDetail,
     SectorFlowResponse, SectorFlowSeriesLine, SectorFlowSeriesPoint, SectorFlowSeriesResponse,
 };
-use quant::analyze_quant;
+use quant::analyze_quant_for_symbol;
 use realtime::RealtimeManager;
 use sectorflow::{china_date_key, run_sector_flow_sampler, SectorFlowClient};
 use std::collections::{BTreeMap, BTreeSet};
@@ -178,6 +181,9 @@ async fn load_order_book(
     state: State<'_, AppState>,
 ) -> Result<OrderBookSnapshot, String> {
     let symbol = normalize_symbol(&input_symbol);
+    if !market::supports_order_book(&symbol) {
+        return Err("该市场不提供多档盘口数据；外汇 / 贵金属仅使用价格 K 线分析".to_string());
+    }
     let value = state
         .futu
         .order_book(&symbol, 10)
@@ -228,6 +234,111 @@ fn parse_order_book_snapshot(value: &serde_json::Value) -> Option<OrderBookSnaps
     })
 }
 
+fn supported_ktype(ktype: i32) -> bool {
+    matches!(
+        ktype,
+        1 | 2
+            | 3
+            | 4
+            | 5
+            | 6
+            | 7
+            | 8
+            | 9
+            | 10
+            | 11
+            | 14
+            | 15
+            | 26
+            | 29
+            | 101
+            | 105
+            | 110
+            | 115
+            | 130
+            | 145
+    )
+}
+
+fn intraday_ktype(ktype: i32) -> bool {
+    matches!(
+        ktype,
+        1 | 6 | 7 | 8 | 9 | 10 | 14 | 15 | 26 | 29 | 101 | 105 | 110 | 115 | 130 | 145
+    )
+}
+
+async fn load_klines_inner(
+    input_symbol: &str,
+    ktype: i32,
+    num: Option<u32>,
+    state: &State<'_, AppState>,
+) -> Result<Vec<Candle>, String> {
+    if !supported_ktype(ktype) {
+        return Err(format!(
+            "不支持的 K 线周期 ktype={ktype}；支持秒级、1m–4h、日/周/月/季/年"
+        ));
+    }
+    let symbol = normalize_symbol(input_symbol);
+    let num = num.unwrap_or(370).clamp(1, 370);
+    let kline_value = match state.futu.cur_kline(&symbol, ktype, num).await {
+        Ok(value) => value,
+        Err(realtime_error) => {
+            let history_result = if intraday_ktype(ktype) {
+                state.futu.history_minute_kline(&symbol, ktype, num).await
+            } else {
+                state.futu.history_kline(&symbol, ktype, num).await
+            };
+            history_result.map_err(|history_error| {
+                format!(
+                    "K 线获取失败。cur-kline：{}；history-kline：{}",
+                    error_string(realtime_error),
+                    error_string(history_error)
+                )
+            })?
+        }
+    };
+    let candles = parse_candles(&kline_value);
+    if candles.is_empty() {
+        let cached = state
+            .store
+            .load_candles(&symbol, ktype, num as usize)
+            .unwrap_or_default();
+        if !cached.is_empty() {
+            return Ok(cached);
+        }
+    }
+    let _ = state.store.insert_candles(&symbol, ktype, &candles);
+    Ok(candles)
+}
+
+#[tauri::command]
+async fn load_kline_candles(
+    input_symbol: String,
+    ktype: i32,
+    num: Option<u32>,
+    state: State<'_, AppState>,
+) -> Result<Vec<Candle>, String> {
+    load_klines_inner(&input_symbol, ktype, num, &state).await
+}
+
+#[tauri::command]
+async fn load_cached_kline_candles(
+    input_symbol: String,
+    ktype: i32,
+    num: Option<u32>,
+    state: State<'_, AppState>,
+) -> Result<Vec<Candle>, String> {
+    if !supported_ktype(ktype) {
+        return Err(format!("不支持的 K 线周期 ktype={ktype}"));
+    }
+    let symbol = normalize_symbol(&input_symbol);
+    let num = num.unwrap_or(370).clamp(1, 370);
+    state
+        .store
+        .load_candles(&symbol, ktype, num as usize)
+        .map_err(error_string)
+}
+
 #[tauri::command]
 async fn load_intraday_candles(
     input_symbol: String,
@@ -235,28 +346,16 @@ async fn load_intraday_candles(
     num: Option<u32>,
     state: State<'_, AppState>,
 ) -> Result<Vec<Candle>, String> {
-    if !matches!(ktype, 1 | 6 | 7) {
-        return Err(format!("不支持的分钟周期 ktype={ktype}；仅支持 1m/5m/15m"));
-    }
-    let symbol = normalize_symbol(&input_symbol);
-    let num = num.unwrap_or(370).clamp(1, 370);
-    let minute_value = match state.futu.cur_kline(&symbol, ktype, num).await {
-        Ok(value) => value,
-        Err(realtime_error) => state
-            .futu
-            .history_minute_kline(&symbol, ktype, num)
-            .await
-            .map_err(|history_error| {
-                format!(
-                    "分钟 K 线获取失败。cur-kline：{}；history-kline：{}",
-                    error_string(realtime_error),
-                    error_string(history_error)
-                )
-            })?,
-    };
-    let candles = parse_candles(&minute_value);
-    let _ = state.store.insert_candles(&symbol, ktype, &candles);
-    Ok(candles)
+    load_klines_inner(&input_symbol, ktype, num, &state).await
+}
+
+#[tauri::command]
+async fn analyze_timeframe_candles(
+    candles: Vec<Candle>,
+    timeframe: Option<String>,
+) -> Result<models::IntradayAnalysis, String> {
+    let use_session_vwap = !matches!(timeframe.as_deref(), Some("1D" | "1W" | "1M" | "1Q" | "1Y"));
+    Ok(analyze_period_candles(&candles, use_session_vwap))
 }
 
 #[tauri::command]
@@ -266,12 +365,31 @@ async fn load_symbol_analysis(
 ) -> Result<AnalysisPayload, String> {
     let symbol = normalize_symbol(&input_symbol);
     let futu = state.futu.clone();
+    let capital_supported = !market::is_forex_symbol(&symbol);
     let monthly_task = futu.history_kline(&symbol, 4, 180);
     let daily_task = futu.history_kline(&symbol, 2, 370);
     let minute_task = futu.cur_kline(&symbol, 6, 370);
-    let flow_task = futu.capital_flow(&symbol);
-    let distribution_task = futu.capital_distribution(&symbol);
-    let ticker_task = futu.rt_ticker(&symbol, 750);
+    let flow_task = async {
+        if capital_supported {
+            Some(futu.capital_flow(&symbol).await)
+        } else {
+            None
+        }
+    };
+    let distribution_task = async {
+        if capital_supported {
+            Some(futu.capital_distribution(&symbol).await)
+        } else {
+            None
+        }
+    };
+    let ticker_task = async {
+        if capital_supported {
+            Some(futu.rt_ticker(&symbol, 750).await)
+        } else {
+            None
+        }
+    };
     let (
         monthly_result,
         daily_result,
@@ -326,24 +444,26 @@ async fn load_symbol_analysis(
 
     let mut capital_errors = Vec::new();
     let flow_value = match flow_result {
-        Ok(value) => {
+        Some(Ok(value)) => {
             let _ = state.store.insert_capital_flow_json(&symbol, &value);
             Some(value)
         }
-        Err(error) => {
+        Some(Err(error)) => {
             capital_errors.push(format!("分钟资金流：{}", error_string(error)));
             None
         }
+        None => None,
     };
     let distribution_value = match distribution_result {
-        Ok(value) => Some(value),
-        Err(error) => {
+        Some(Ok(value)) => Some(value),
+        Some(Err(error)) => {
             capital_errors.push(format!("资金分布：{}", error_string(error)));
             None
         }
+        None => None,
     };
     let ticker_value = match ticker_result {
-        Ok(value) => {
+        Some(Ok(value)) => {
             if let Some(tickers) = value
                 .pointer("/data/ticker_list")
                 .and_then(|x| x.as_array())
@@ -352,10 +472,11 @@ async fn load_symbol_analysis(
             }
             Some(value)
         }
-        Err(error) => {
+        Some(Err(error)) => {
             capital_errors.push(format!("逐笔成交：{}", error_string(error)));
             None
         }
+        None => None,
     };
 
     let monthly = analyze_monthly(&monthly_candles);
@@ -367,13 +488,17 @@ async fn load_symbol_analysis(
             .risks
             .insert(0, "5 分钟 K 线接口返回空数据；分钟层暂不可用".to_string());
     }
+    let include_capital = !market::is_forex_symbol(&symbol);
+    if !include_capital {
+        capital_errors.clear();
+    }
     let capital = analyze_capital(
         flow_value.as_ref(),
         distribution_value.as_ref(),
         ticker_value.as_ref(),
         capital_errors,
     );
-    let mut quant = analyze_quant(&daily_candles);
+    let mut quant = analyze_quant_for_symbol(&symbol, &daily_candles);
     if let Some(error) = daily_error {
         quant
             .limitations
@@ -384,6 +509,7 @@ async fn load_symbol_analysis(
         quant.direction_score,
         intraday.score,
         capital.score,
+        include_capital,
     );
     let display_name = minute_candles
         .iter()
@@ -496,6 +622,9 @@ fn main() {
             load_sector_flow_series,
             load_order_book,
             load_intraday_candles,
+            load_cached_kline_candles,
+            load_kline_candles,
+            analyze_timeframe_candles,
             load_symbol_analysis,
             start_realtime,
             stop_realtime,

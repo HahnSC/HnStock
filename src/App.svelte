@@ -4,13 +4,15 @@
   import PriceActionHelp from './lib/components/PriceActionHelp.svelte';
   import SectorFlowLines from './lib/components/SectorFlowLines.svelte';
   import {
+    analyzeTimeframeCandles,
     beginOauth,
     clearAuth,
     getAuthStatus,
+    loadCachedKlineCandles,
+    loadKlineCandles,
     loadSectorFlowDetail as fetchSectorFlowDetail,
     loadSectorFlows as fetchSectorFlows,
     loadSectorFlowSeries as fetchSectorFlowSeries,
-    loadIntradayCandles,
     loadOrderBook as fetchOrderBook,
     loadSymbolAnalysis,
     normalizeSecuritySymbol,
@@ -20,24 +22,35 @@
     startRealtime,
     stopRealtime
   } from './lib/api';
-  import { buildDailyOverlays, buildMinuteOverlays, buildMonthlyOverlays, type ChartOverlayBundle } from './lib/chartAnalysis';
-  import { createDemoAnalysis, createDemoIntradayCandles, createDemoSectorDetail, createDemoSectorFlows, createDemoSectorFlowSeries } from './lib/demo';
+  import { buildDailyOverlays, buildMonthlyOverlays, buildTimeframeOverlays, completedPriceActionCandles, type ChartOverlayBundle } from './lib/chartAnalysis';
+  import { createDemoAnalysis, createDemoFxAnalysis, createDemoFxTimeframeCandles, createDemoSectorDetail, createDemoSectorFlows, createDemoSectorFlowSeries, createDemoTimeframeCandles } from './lib/demo';
   import { formatAmount, formatDateNumber, formatFactorValue, formatPercent, formatPrice, formatTime, signedClass } from './lib/format';
-  import type { AnalysisPayload, AuthStatus, Candle, IntradayPeriod, OrderBookLevel, OrderBookSnapshot, OrderflowSnapshot, QuantFactor, RealtimeEvent, SectorDimension, SectorFlowDetail, SectorFlowItem, SectorFlowResponse, SectorFlowSeriesResponse } from './lib/types';
+  import { hasUsableVolume, isForexActiveAt, isForexSymbol, isForexWeekendClosedAt, nextForexCandleEnd, nextForexSessionOpen, periodCandleComplete, priceDigitsForSymbol, supportsCapitalFlow, supportsOrderBook, tradingDateKey } from './lib/market';
+  import { isDailyPlusTimeframe, isSubminuteTimeframe, isTimeframe, minAutoRefreshMs, timeframeConfigs, timeframeGroups } from './lib/timeframes';
+  import type { AnalysisPayload, AuthStatus, Candle, IntradayAnalysis, OrderBookLevel, OrderBookSnapshot, OrderflowSnapshot, QuantFactor, RealtimeEvent, SectorDimension, SectorFlowDetail, SectorFlowItem, SectorFlowResponse, SectorFlowSeriesResponse, Timeframe } from './lib/types';
 
-  const intradayPeriodConfigs: Record<IntradayPeriod, { label: string; ktype: number; durationMs: number; visibleBars: number }> = {
-    '1m': { label: '1 分钟', ktype: 1, durationMs: 60_000, visibleBars: 180 },
-    '5m': { label: '5 分钟', ktype: 6, durationMs: 5 * 60_000, visibleBars: 96 },
-    '15m': { label: '15 分钟', ktype: 7, durationMs: 15 * 60_000, visibleBars: 64 }
-  };
-  const intradayPeriodOrder: IntradayPeriod[] = ['1m', '5m', '15m'];
+  const SYMBOL_STORAGE_KEY = 'hnstockview.symbol';
+  const TIMEFRAME_STORAGE_KEY = 'hnstockview.timeframe';
 
-  function emptyIntradayCandles(): Record<IntradayPeriod, Candle[]> {
-    return { '1m': [], '5m': [], '15m': [] };
+  function readStorage(key: string): string {
+    try {
+      return window.localStorage.getItem(key) ?? '';
+    } catch {
+      return '';
+    }
   }
 
-  let symbol = '588170';
-  let normalizedSymbol = 'SH.588170';
+  function writeStorage(key: string, value: string): void {
+    try {
+      window.localStorage.setItem(key, value);
+    } catch {
+    }
+  }
+
+  const storedTimeframe = readStorage(TIMEFRAME_STORAGE_KEY);
+  const initialTimeframe: Timeframe = isTimeframe(storedTimeframe) ? storedTimeframe : '5m';
+  let symbol = readStorage(SYMBOL_STORAGE_KEY) || '588170';
+  let normalizedSymbol = symbol.trim().toUpperCase();
   let auth: AuthStatus | null = null;
   let analysis: AnalysisPayload | null = null;
   let loading = false;
@@ -53,6 +66,7 @@
   let orderBookError = '';
   let unlistenRealtime: (() => void) | undefined;
   let demoMode = false;
+  let demoMarket: 'stock' | 'fx' = 'stock';
   let sectorDimension: SectorDimension = 'industry';
   let sectorData: SectorFlowResponse | null = null;
   let sectorSeries: SectorFlowSeriesResponse | null = null;
@@ -76,19 +90,34 @@
   let strongestSector: SectorFlowItem | null = null;
   let weakestSector: SectorFlowItem | null = null;
   let sectorAutoTimer: number | undefined;
-  let selectedIntradayPeriod: IntradayPeriod = '5m';
-  let intradayCandles: Record<IntradayPeriod, Candle[]> = emptyIntradayCandles();
-  let activeIntradayCandles: Candle[] = [];
-  let intradayLoading = false;
-  let intradayLoadError = '';
-  let intradayCountdown = '--';
-  let intradayRequest = 0;
-  let intradayAttempts: Partial<Record<IntradayPeriod, number>> = {};
-  let intradayLoaded: Partial<Record<IntradayPeriod, boolean>> = {};
+  let selectedTimeframe: Timeframe = initialTimeframe;
+  let timeframeCandles: Partial<Record<Timeframe, Candle[]>> = {};
+  let activeTimeframeCandles: Candle[] = [];
+  let timeframeLoading: Partial<Record<Timeframe, boolean>> = {};
+  let timeframeErrors: Partial<Record<Timeframe, string>> = {};
+  let timeframeNetworkLoaded: Partial<Record<Timeframe, boolean>> = {};
+  let timeframeAttempts: Partial<Record<Timeframe, number>> = {};
+  let timeframeCountdown = '--';
+  let timeframePaInput: Candle[] = [];
+  let timeframePaInputKey = '';
+  let timeframeAnalysis: IntradayAnalysis | null = null;
+  let timeframeAnalysisPending = false;
+  let timeframeOverlayPending = false;
+  let timeframeChartOverlays: ChartOverlayBundle = { lines: [], markers: [] };
   let lastAutoRefreshEnd = 0;
-  let nextAutoRefreshAt = 0;
   let nowMs = Date.now();
   let clockTimer: number | undefined;
+  let paWorker: Worker | undefined;
+  let lastOverlayTask: { candles: Candle[]; enabled: Record<string, boolean>; paItems: Candle[]; period: Timeframe } | null = null;
+  let overlayThrottleTimer: number | undefined;
+  let timeframeSelectTimer: number | undefined;
+  let overlayRequestId = 0;
+  let overlayRequestedKey = '';
+  let analysisRequestId = 0;
+  let analysisRequestedKey = '';
+  let latestAnalysisTask: { items: Candle[]; period: Timeframe } | null = null;
+  let analysisDebounceTimer: number | undefined;
+  const timeframeInflight = new Map<string, Promise<Candle[]>>();
   let overlayToggles: Record<string, boolean> = {
     '5m:vwap': false,
     '5m:ma': false,
@@ -97,6 +126,7 @@
     '5m:channel': true,
     '5m:fibonacci': true,
     '5m:pa': true,
+    '5m:compact-labels': true,
     '5m:session-open': true,
     '5m:prev-close': true,
     'd:ma': false,
@@ -113,20 +143,47 @@
     'm:fibonacci': true,
     'm:pa': true
   };
-  let minuteChartOverlays: ChartOverlayBundle = { lines: [], markers: [] };
   let dailyChartOverlays: ChartOverlayBundle = { lines: [], markers: [] };
   let monthlyChartOverlays: ChartOverlayBundle = { lines: [], markers: [] };
 
   onMount(async () => {
+    if (typeof Worker !== 'undefined') {
+      try {
+        paWorker = new Worker(new URL('./lib/paWorker.ts', import.meta.url), { type: 'module' });
+        paWorker.onmessage = handlePaWorkerMessage;
+        paWorker.onerror = () => {
+          const task = lastOverlayTask;
+          paWorker?.terminate();
+          paWorker = undefined;
+          overlayRequestedKey = '';
+          if (task) {
+            window.setTimeout(() => {
+              timeframeChartOverlays = buildTimeframeOverlays(task.candles, task.enabled, task.paItems, task.period);
+              timeframeOverlayPending = false;
+            }, 0);
+          } else {
+            timeframeOverlayPending = false;
+          }
+        };
+      } catch {
+        paWorker = undefined;
+      }
+    }
     await refreshAuth();
     realtimeRunning = Boolean(await realtimeStatus().catch(() => null));
     unlistenRealtime = await onRealtimeEvent(handleRealtimeEvent);
+    const demoParam = new URLSearchParams(window.location.search).get('demo');
     demoMode = new URLSearchParams(window.location.search).has('demo');
+    demoMarket = demoParam === 'fx' ? 'fx' : 'stock';
     if (demoMode) {
       loadDemo();
     } else {
       void loadSectorFlows();
       void loadSectorFlowSeriesData();
+      if (auth?.authenticated && !analysis && !loading) {
+        noticeMessage = '检测到已授权账号，正在自动加载上次标的…';
+        void loadAnalysis();
+      }
     }
     sectorAutoTimer = window.setInterval(() => {
       if (!demoMode && !sectorLoading && !document.hidden) {
@@ -136,12 +193,16 @@
     }, 60_000);
     clockTimer = window.setInterval(() => {
       nowMs = Date.now();
-      maybeAutoRefreshIntraday();
+      maybeAutoRefreshTimeframe();
     }, 1_000);
   });
 
   onDestroy(() => {
     unlistenRealtime?.();
+    paWorker?.terminate();
+    if (analysisDebounceTimer !== undefined) window.clearTimeout(analysisDebounceTimer);
+    if (overlayThrottleTimer !== undefined) window.clearTimeout(overlayThrottleTimer);
+    if (timeframeSelectTimer !== undefined) window.clearTimeout(timeframeSelectTimer);
     if (sectorAutoTimer !== undefined) window.clearInterval(sectorAutoTimer);
     if (clockTimer !== undefined) window.clearInterval(clockTimer);
   });
@@ -189,7 +250,46 @@
     noticeMessage = '已清除本地授权。';
   }
 
+  function invalidatePendingTimeframeWork() {
+    overlayRequestId += 1;
+    analysisRequestId += 1;
+    if (overlayThrottleTimer !== undefined) {
+      window.clearTimeout(overlayThrottleTimer);
+      overlayThrottleTimer = undefined;
+    }
+    if (analysisDebounceTimer !== undefined) {
+      window.clearTimeout(analysisDebounceTimer);
+      analysisDebounceTimer = undefined;
+    }
+    if (timeframeSelectTimer !== undefined) {
+      window.clearTimeout(timeframeSelectTimer);
+      timeframeSelectTimer = undefined;
+    }
+    lastOverlayTask = null;
+    latestAnalysisTask = null;
+  }
+
+  function resetTimeframeState(payload: AnalysisPayload, seeded: Partial<Record<Timeframe, Candle[]>>, networkSeeded: Timeframe[]) {
+    timeframeCandles = seeded;
+    timeframeLoading = {};
+    timeframeErrors = {};
+    timeframeAttempts = {};
+    timeframeNetworkLoaded = Object.fromEntries(networkSeeded.map((period) => [period, true]));
+    timeframeInflight.clear();
+    timeframePaInput = [];
+    timeframePaInputKey = '';
+    timeframeAnalysis = selectedTimeframe === '5m' ? payload.intraday : null;
+    timeframeAnalysisPending = false;
+    timeframeOverlayPending = false;
+    timeframeChartOverlays = { lines: [], markers: [] };
+    overlayRequestedKey = '';
+    analysisRequestedKey = '';
+    invalidatePendingTimeframeWork();
+    lastAutoRefreshEnd = 0;
+  }
+
   async function loadAnalysis() {
+    if (loading) return;
     loading = true;
     errorMessage = '';
     noticeMessage = '';
@@ -197,13 +297,22 @@
     try {
       analysis = await loadSymbolAnalysis(symbol);
       normalizedSymbol = analysis.symbol;
-      selectedIntradayPeriod = '5m';
-      intradayCandles = { ...emptyIntradayCandles(), '5m': analysis.minute_candles };
-      intradayAttempts = {};
-      intradayLoaded = { '5m': true };
-      lastAutoRefreshEnd = 0;
-      nextAutoRefreshAt = 0;
-      intradayLoadError = '';
+      writeStorage(SYMBOL_STORAGE_KEY, symbol.trim());
+      writeStorage(TIMEFRAME_STORAGE_KEY, selectedTimeframe);
+      resetTimeframeState(
+        analysis,
+        {
+          '5m': analysis.minute_candles.slice(-370),
+          '1D': analysis.daily_candles.slice(-370),
+          '1M': analysis.monthly_candles.slice(-370)
+        },
+        ['5m', '1D', '1M']
+      );
+      liveOrderBook = null;
+      liveOrderflow = null;
+      orderBookError = '';
+      events = [];
+      void ensureTimeframeData(selectedTimeframe);
       void refreshOrderBookSnapshot();
       void ensureRealtimeAutoStart();
     } catch (error) {
@@ -215,21 +324,39 @@
 
   function loadDemo() {
     demoMode = true;
-    analysis = createDemoAnalysis();
+    const compactInput = symbol.trim().toUpperCase().replace(/[^A-Z]/g, '');
+    const wantsFxDemo = demoMarket === 'fx' || normalizedSymbol.startsWith('FX.') || /^[A-Z]{6}$/.test(compactInput);
+    demoMarket = wantsFxDemo ? 'fx' : 'stock';
+    analysis = wantsFxDemo ? createDemoFxAnalysis() : createDemoAnalysis();
+    symbol = analysis.input_symbol;
     normalizedSymbol = analysis.symbol;
-    selectedIntradayPeriod = '5m';
-    intradayCandles = {
-      '1m': createDemoIntradayCandles('1m'),
-      '5m': analysis.minute_candles,
-      '15m': createDemoIntradayCandles('15m')
-    };
-    intradayAttempts = {};
-    intradayLoaded = { '1m': true, '5m': true, '15m': true };
-    intradayLoadError = '';
-    liveOrderBook = createDemoOrderBook(analysis.minute_candles.at(-1)?.close ?? 1);
+    const minuteSeed = wantsFxDemo
+      ? {
+          '1m': createDemoFxTimeframeCandles('1m'),
+          '5m': analysis.minute_candles,
+          '15m': createDemoFxTimeframeCandles('15m')
+        }
+      : {
+          '1m': createDemoTimeframeCandles('1m'),
+          '5m': analysis.minute_candles,
+          '15m': createDemoTimeframeCandles('15m')
+        };
+    resetTimeframeState(
+      analysis,
+      {
+        ...minuteSeed,
+        '1D': analysis.daily_candles,
+        '1M': analysis.monthly_candles
+      },
+      ['1m', '5m', '15m', '1D', '1M']
+    );
+    liveOrderBook = wantsFxDemo ? null : createDemoOrderBook(analysis.minute_candles.at(-1)?.close ?? 1);
     orderBookError = '';
-    noticeMessage = '当前展示的是本地演示数据，用于验证界面。';
+    noticeMessage = wantsFxDemo
+      ? '当前展示的是 XAUUSD 本地演示数据，用于验证外汇贵金属界面。'
+      : '当前展示的是本地演示数据，用于验证界面。';
     errorMessage = '';
+    void ensureTimeframeData(selectedTimeframe);
     void loadSectorFlows(true);
     void loadSectorFlowSeriesData();
   }
@@ -340,10 +467,13 @@
     (worst, item) => (!worst || item.net_inflow < worst.net_inflow ? item : worst),
     null
   );
-  $: activeIntradayCandles = intradayCandles[selectedIntradayPeriod] ?? [];
-  $: minuteChartOverlays = buildMinuteOverlays(activeIntradayCandles, overlayToggles);
-  $: intradayCountdown = formatIntradayCountdown(activeIntradayCandles, selectedIntradayPeriod, nowMs);
-  $: activeSessionStats = sessionOpenStats(activeIntradayCandles);
+  $: activeTimeframeCandles = timeframeCandles[selectedTimeframe] ?? [];
+  $: activeTimeframeConfig = timeframeConfigs[selectedTimeframe];
+  $: syncTimeframePriceActionInput(activeTimeframeCandles, selectedTimeframe, nowMs);
+  $: scheduleTimeframeOverlayCalculation(activeTimeframeCandles, overlayToggles, timeframePaInput, selectedTimeframe);
+  $: scheduleSelectedTimeframeAnalysis(timeframePaInput, selectedTimeframe);
+  $: timeframeCountdown = formatTimeframeCountdown(activeTimeframeCandles, selectedTimeframe, nowMs);
+  $: activeSessionStats = sessionOpenStats(activeTimeframeCandles);
   $: dailyChartOverlays = analysis
     ? buildDailyOverlays(completedDailyCandles(analysis), overlayToggles)
     : { lines: [], markers: [] };
@@ -355,9 +485,19 @@
         analysis.monthly.resistance
       )
     : { lines: [], markers: [] };
+  $: forexMode = isForexSymbol(normalizedSymbol);
+  $: orderBookSupported = supportsOrderBook(normalizedSymbol);
+  $: capitalSupported = supportsCapitalFlow(normalizedSymbol);
+  $: volumeSupported = hasUsableVolume(normalizedSymbol);
+  $: priceDigits = priceDigitsForSymbol(normalizedSymbol);
 
   async function refreshOrderBookSnapshot() {
     if (demoMode || !analysis) return;
+    if (!supportsOrderBook(normalizedSymbol)) {
+      liveOrderBook = null;
+      orderBookError = '';
+      return;
+    }
     try {
       liveOrderBook = await fetchOrderBook(normalizedSymbol);
       orderBookError = '';
@@ -382,60 +522,292 @@
     }
   }
 
-  function selectIntradayPeriod(period: IntradayPeriod) {
-    selectedIntradayPeriod = period;
-    nextAutoRefreshAt = 0;
-    if (!intradayLoaded[period]) {
-      void refreshIntradayCandles(period);
-    }
+  function timeframeCacheKey(securitySymbol: string, period: Timeframe): string {
+    return `${securitySymbol}|${period}`;
   }
 
-  async function refreshIntradayCandles(period: IntradayPeriod = selectedIntradayPeriod, silent = false) {
-    if (demoMode || !analysis) return;
-    const config = intradayPeriodConfigs[period];
-    intradayAttempts = { ...intradayAttempts, [period]: Date.now() };
-    const request = ++intradayRequest;
-    intradayLoading = true;
-    if (!silent) intradayLoadError = '';
-    try {
-      const candles = await loadIntradayCandles(normalizedSymbol, config.ktype, 370);
-      if (request !== intradayRequest) return;
-      intradayCandles = { ...intradayCandles, [period]: candles.slice(-370) };
-      if (period === '5m') {
-        analysis = { ...analysis, minute_candles: candles.slice(-370) };
-      }
-      intradayLoaded = { ...intradayLoaded, [period]: true };
-      intradayLoadError = '';
-    } catch (error) {
-      if (request === intradayRequest) {
-        intradayLoadError = `${config.label} K 线刷新失败：${String(error)}`;
-      }
-    } finally {
-      if (request === intradayRequest) {
-        intradayLoading = false;
-      }
-    }
+  function timeframeRetryCooldownMs(period: Timeframe): number {
+    if (isSubminuteTimeframe(period)) return 30_000;
+    if (isDailyPlusTimeframe(period)) return 10 * 60_000;
+    return 60_000;
   }
 
-  function maybeAutoRefreshIntraday() {
-    if (!analysis || demoMode || intradayLoading) return;
-    const latest = activeIntradayCandles.at(-1);
-    if (!latest) return;
-    const end = latest.time_key + intradayPeriodConfigs[selectedIntradayPeriod].durationMs;
-    if (nowMs <= end + 800) return;
-    if (lastAutoRefreshEnd !== end) {
-      lastAutoRefreshEnd = end;
-      nextAutoRefreshAt = nextIntradayCandleStart(end, selectedIntradayPeriod, normalizedSymbol);
-      void refreshIntradayCandles(selectedIntradayPeriod, true);
+  function mergeCandlesByTime(base: Candle[], incoming: Candle[], maxLength = 370): Candle[] {
+    const merged = new Map<number, Candle>();
+    for (const candle of base) {
+      if (candle.time_key > 0) merged.set(candle.time_key, candle);
+    }
+    for (const candle of incoming) {
+      if (candle.time_key > 0) merged.set(candle.time_key, candle);
+    }
+    return [...merged.values()].sort((left, right) => left.time_key - right.time_key).slice(-maxLength);
+  }
+
+  async function ensureTimeframeData(period: Timeframe, force = false): Promise<void> {
+    if (!analysis) return;
+    if (demoMode) {
+      if (force || !timeframeCandles[period]?.length) {
+        const candles = demoMarket === 'fx' ? createDemoFxTimeframeCandles(period) : createDemoTimeframeCandles(period);
+        timeframeCandles = { ...timeframeCandles, [period]: candles };
+        timeframeNetworkLoaded = { ...timeframeNetworkLoaded, [period]: true };
+      }
       return;
     }
-    if (!nextAutoRefreshAt) {
-      nextAutoRefreshAt = nextIntradayCandleStart(end, selectedIntradayPeriod, normalizedSymbol);
+
+    const requestSymbol = normalizedSymbol;
+    const config = timeframeConfigs[period];
+    const existing = timeframeCandles[period] ?? [];
+    const now = Date.now();
+    const alreadyLoaded = timeframeNetworkLoaded[period] === true;
+    if (!force && alreadyLoaded && existing.length) return;
+    const lastAttempt = timeframeAttempts[period] ?? 0;
+    if (!force && lastAttempt > 0 && now - lastAttempt < timeframeRetryCooldownMs(period)) return;
+    if (!force && isSubminuteTimeframe(period) && now - lastAttempt < minAutoRefreshMs(period)) return;
+
+    const key = timeframeCacheKey(requestSymbol, period);
+    let promise = timeframeInflight.get(key);
+    if (!promise) {
+      timeframeAttempts = { ...timeframeAttempts, [period]: now };
+      timeframeLoading = { ...timeframeLoading, [period]: true };
+      promise = (async () => {
+        try {
+          if (!alreadyLoaded) {
+            const cached = await loadCachedKlineCandles(requestSymbol, config.ktype, 370).catch(() => []);
+            if (cached.length && normalizedSymbol === requestSymbol && timeframeNetworkLoaded[period] !== true) {
+              const liveSeeded = timeframeCandles[period] ?? [];
+              timeframeCandles = { ...timeframeCandles, [period]: mergeCandlesByTime(cached, liveSeeded) };
+            }
+          }
+          const candles = await loadKlineCandles(requestSymbol, config.ktype, 370);
+          if (normalizedSymbol !== requestSymbol) return candles;
+          const latestNetworkTime = candles.at(-1)?.time_key ?? 0;
+          const newerPushed = (timeframeCandles[period] ?? []).filter((item) => item.time_key > latestNetworkTime);
+          const merged = mergeCandlesByTime(candles, newerPushed);
+          timeframeCandles = { ...timeframeCandles, [period]: merged };
+          timeframeNetworkLoaded = { ...timeframeNetworkLoaded, [period]: true };
+          timeframeErrors = { ...timeframeErrors, [period]: '' };
+          if (period === selectedTimeframe && merged.length) {
+            lastAutoRefreshEnd = merged.at(-1)?.time_key ?? lastAutoRefreshEnd;
+          }
+          if (period === '5m' && analysis?.symbol === requestSymbol) {
+            analysis = { ...analysis, minute_candles: merged };
+          }
+          if (period === '1D' && analysis?.symbol === requestSymbol && merged.length) {
+            analysis = { ...analysis, daily_candles: merged };
+          }
+          if (period === '1M' && analysis?.symbol === requestSymbol && merged.length) {
+            analysis = { ...analysis, monthly_candles: merged };
+          }
+          return merged;
+        } catch (error) {
+          if (normalizedSymbol === requestSymbol) {
+            timeframeErrors = { ...timeframeErrors, [period]: `${config.label} K 线刷新失败：${String(error)}` };
+          }
+          return timeframeCandles[period] ?? [];
+        } finally {
+          if (normalizedSymbol === requestSymbol) {
+            timeframeLoading = { ...timeframeLoading, [period]: false };
+          }
+        }
+      })();
+      timeframeInflight.set(key, promise);
     }
-    if (nextAutoRefreshAt && nowMs >= nextAutoRefreshAt) {
-      nextAutoRefreshAt = nextIntradayCandleStart(nowMs, selectedIntradayPeriod, normalizedSymbol);
-      void refreshIntradayCandles(selectedIntradayPeriod, true);
+    try {
+      await promise;
+    } finally {
+      if (timeframeInflight.get(key) === promise) timeframeInflight.delete(key);
     }
+  }
+
+  function refreshSelectedTimeframe() {
+    void ensureTimeframeData(selectedTimeframe, true);
+    if (!isDailyPlusTimeframe(selectedTimeframe)) void refreshOrderBookSnapshot();
+  }
+
+  function selectTimeframe(period: Timeframe) {
+    if (period === selectedTimeframe) {
+      void ensureTimeframeData(period);
+      return;
+    }
+    selectedTimeframe = period;
+    writeStorage(TIMEFRAME_STORAGE_KEY, period);
+    lastAutoRefreshEnd = 0;
+    timeframeAnalysis = null;
+    timeframeAnalysisPending = false;
+    timeframeChartOverlays = { lines: [], markers: [] };
+    timeframePaInputKey = '';
+    overlayRequestedKey = '';
+    analysisRequestedKey = '';
+    invalidatePendingTimeframeWork();
+    if (demoMode) {
+      const close = timeframeCandles[period]?.at(-1)?.close;
+      if (close && orderBookSupported) liveOrderBook = createDemoOrderBook(close);
+    }
+    if (timeframeSelectTimer !== undefined) window.clearTimeout(timeframeSelectTimer);
+    timeframeSelectTimer = window.setTimeout(() => {
+      timeframeSelectTimer = undefined;
+      void ensureTimeframeData(period);
+    }, 140);
+  }
+
+  function usesRealtimeKlinePush(period: Timeframe): boolean {
+    if (!timeframeConfigs[period].pushPeriod) return false;
+    return period !== '10m' && period !== '120m' && period !== '180m' && period !== '240m';
+  }
+
+  function maybeAutoRefreshTimeframe() {
+    if (!analysis || demoMode || timeframeLoading[selectedTimeframe]) return;
+    if (isDailyPlusTimeframe(selectedTimeframe)) return;
+    const latest = activeTimeframeCandles.at(-1);
+    if (!latest) {
+      if ((timeframeAttempts[selectedTimeframe] ?? 0) > 0 && !isIntradaySessionTime(nowMs, normalizedSymbol)) return;
+      void ensureTimeframeData(selectedTimeframe);
+      return;
+    }
+    const end = latest.time_key;
+    if (realtimeRunning && !isSubminuteTimeframe(selectedTimeframe)) {
+      if (usesRealtimeKlinePush(selectedTimeframe)) return;
+      if (!isIntradaySessionTime(nowMs, normalizedSymbol)) {
+        if (lastAutoRefreshEnd !== end) {
+          lastAutoRefreshEnd = end;
+          void ensureTimeframeData(selectedTimeframe, true);
+        }
+        return;
+      }
+      if (nowMs - (timeframeAttempts[selectedTimeframe] ?? 0) >= 60_000) {
+        void ensureTimeframeData(selectedTimeframe, true);
+      }
+      return;
+    }
+    if (nowMs <= end + 800) return;
+    if (isSubminuteTimeframe(selectedTimeframe)) {
+      if (!isIntradaySessionTime(nowMs, normalizedSymbol)) {
+        if (lastAutoRefreshEnd !== end) {
+          lastAutoRefreshEnd = end;
+          void ensureTimeframeData(selectedTimeframe, true);
+        }
+        return;
+      }
+      if (nowMs - (timeframeAttempts[selectedTimeframe] ?? 0) >= minAutoRefreshMs(selectedTimeframe)) {
+        void ensureTimeframeData(selectedTimeframe, true);
+      }
+      return;
+    }
+    if (lastAutoRefreshEnd !== end) {
+      lastAutoRefreshEnd = end;
+      void ensureTimeframeData(selectedTimeframe, true);
+    }
+  }
+
+  function candleFingerprint(items: Candle[]): string {
+    const first = items[0]?.time_key ?? 0;
+    const tail = items
+      .slice(-3)
+      .map((item) => `${item.time_key}:${item.open}:${item.high}:${item.low}:${item.close}:${item.volume}`)
+      .join('|');
+    return `${items.length}|${first}|${tail}`;
+  }
+
+  function syncTimeframePriceActionInput(items: Candle[], period: Timeframe, now: number) {
+    let completed: Candle[];
+    if (isDailyPlusTimeframe(period)) {
+      completed = items.filter((item) => {
+        const date = item.date > 0 ? item.date : tradingDateKey(normalizedSymbol, item.time_key);
+        return periodCandleComplete(normalizedSymbol, period as '1D' | '1W' | '1M' | '1Q' | '1Y', date, now);
+      });
+    } else {
+      completed = completedPriceActionCandles(items, now);
+    }
+    const key = `${normalizedSymbol}|${period}|${candleFingerprint(completed)}`;
+    if (key === timeframePaInputKey) return;
+    timeframePaInputKey = key;
+    timeframePaInput = completed;
+  }
+
+  function scheduleTimeframeOverlayCalculation(items: Candle[], enabled: Record<string, boolean>, paItems: Candle[], period: Timeframe) {
+    if (!items.length) {
+      timeframeChartOverlays = { lines: [], markers: [] };
+      timeframeOverlayPending = false;
+      overlayRequestedKey = '';
+      return;
+    }
+    const key = `${normalizedSymbol}|${period}|${candleFingerprint(items)}|${candleFingerprint(paItems)}|${JSON.stringify(enabled)}`;
+    if (key === overlayRequestedKey) return;
+    overlayRequestedKey = key;
+    overlayRequestId += 1;
+    lastOverlayTask = { candles: items, enabled, paItems, period };
+    timeframeOverlayPending = true;
+    if (overlayThrottleTimer !== undefined) return;
+    overlayThrottleTimer = window.setTimeout(dispatchOverlayTask, isSubminuteTimeframe(period) ? 220 : 120);
+  }
+
+  function dispatchOverlayTask() {
+    overlayThrottleTimer = undefined;
+    const task = lastOverlayTask;
+    if (!task) {
+      timeframeOverlayPending = false;
+      return;
+    }
+    const requestId = overlayRequestId;
+    if (paWorker) {
+      paWorker.postMessage({
+        id: requestId,
+        candles: task.candles,
+        enabled: task.enabled,
+        priceActionCandles: task.paItems,
+        timeframe: task.period
+      });
+      return;
+    }
+    timeframeChartOverlays = buildTimeframeOverlays(task.candles, task.enabled, task.paItems, task.period);
+    timeframeOverlayPending = false;
+  }
+
+  function handlePaWorkerMessage(event: MessageEvent<{ id: number; result?: ChartOverlayBundle; error?: string }>) {
+    const response = event.data;
+    if (response.id !== overlayRequestId) return;
+    timeframeChartOverlays = response.result ?? { lines: [], markers: [] };
+    timeframeOverlayPending = false;
+  }
+
+  function scheduleSelectedTimeframeAnalysis(items: Candle[], period: Timeframe) {
+    if (!analysis) return;
+    if (!items.length) {
+      timeframeAnalysis = null;
+      timeframeAnalysisPending = false;
+      analysisRequestedKey = '';
+      return;
+    }
+    const key = `${normalizedSymbol}|${period}|${candleFingerprint(items)}`;
+    if (key === analysisRequestedKey) return;
+    analysisRequestedKey = key;
+    analysisRequestId += 1;
+    latestAnalysisTask = { items, period };
+    timeframeAnalysisPending = true;
+    if (analysisDebounceTimer !== undefined) return;
+    analysisDebounceTimer = window.setTimeout(dispatchTimeframeAnalysis, 240);
+  }
+
+  function dispatchTimeframeAnalysis() {
+    analysisDebounceTimer = undefined;
+    const task = latestAnalysisTask;
+    if (!task) {
+      timeframeAnalysisPending = false;
+      return;
+    }
+    const requestId = analysisRequestId;
+    void (async () => {
+      try {
+        const result = await analyzeTimeframeCandles(task.items, task.period);
+        if (requestId !== analysisRequestId) return;
+        timeframeAnalysis = result;
+      } catch {
+        if (requestId !== analysisRequestId) return;
+        timeframeAnalysis = task.period === '5m' ? analysis?.intraday ?? null : null;
+      } finally {
+        if (requestId === analysisRequestId) timeframeAnalysisPending = false;
+      }
+    })();
   }
 
   function sessionOpenStats(items: Candle[]): { close: number; open: number; pct: number } | null {
@@ -452,32 +824,43 @@
   }
 
   function candleDateKey(candle: Candle): number {
-    if (candle.date > 0) return candle.date;
-    const date = new Date(candle.time_key + 8 * 3600 * 1000);
-    return Number(
-      `${date.getUTCFullYear()}${String(date.getUTCMonth() + 1).padStart(2, '0')}${String(date.getUTCDate()).padStart(2, '0')}`
-    );
+    if (!isForexSymbol(normalizedSymbol) && candle.date > 0) return candle.date;
+    return tradingDateKey(normalizedSymbol, candle.time_key);
   }
 
-  function formatIntradayCountdown(items: Candle[], period: IntradayPeriod, now: number): string {
+  function formatTimeframeCountdown(items: Candle[], period: Timeframe, now: number): string {
+    if (isDailyPlusTimeframe(period)) return '';
     const latest = items.at(-1);
     if (!latest) return '等待数据';
-    const end = latest.time_key + intradayPeriodConfigs[period].durationMs;
+    const end = latest.time_key;
     const remaining = end - now;
     if (remaining <= 0) {
-      let next = nextIntradayCandleStart(end, period, normalizedSymbol);
-      if (next <= now) {
-        next = nextIntradayCandleStart(now, period, normalizedSymbol);
+      if (isIntradaySessionTime(now, normalizedSymbol)) {
+        const overdueSeconds = Math.floor((now - end) / 1000);
+        if (overdueSeconds < 3) return '换线中';
+        if (overdueSeconds < 60) return `延迟 ${overdueSeconds}s`;
+        return `延迟 ${Math.floor(overdueSeconds / 60)}m${overdueSeconds % 60}s`;
       }
+      if (isForexSymbol(normalizedSymbol)) {
+        const nextOpen = nextForexSessionOpen(normalizedSymbol, now);
+        const prefix = isForexWeekendClosedAt(normalizedSymbol, now) ? '周末休市' : '休市';
+        const clock = chinaDateKey(now) === chinaDateKey(nextOpen)
+          ? formatChinaClock(nextOpen)
+          : formatChinaDayClock(nextOpen);
+        return `${prefix} ${clock}`;
+      }
+      const next = nextTimeframeCandleEnd(now, period, normalizedSymbol);
       if (next > now && next - now <= 6 * 3600 * 1000) {
-        return `休市 ${formatChinaClock(next)} 刷新`;
+        return `休市 ${formatChinaClock(next)}`;
       }
-      return '已收盘 / 等待新 K 线';
+      return '已收盘';
     }
     const totalSeconds = Math.max(0, Math.ceil(remaining / 1000));
-    const minutes = Math.floor(totalSeconds / 60);
+    const hours = Math.floor(totalSeconds / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
     const seconds = totalSeconds % 60;
-    return `剩余 ${minutes}:${String(seconds).padStart(2, '0')}`;
+    if (hours > 0) return `${hours}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+    return `${minutes}:${String(seconds).padStart(2, '0')}`;
   }
 
   function formatChinaClock(timeMs: number): string {
@@ -485,9 +868,32 @@
     return `${String(shifted.getUTCHours()).padStart(2, '0')}:${String(shifted.getUTCMinutes()).padStart(2, '0')}`;
   }
 
-  function nextIntradayCandleStart(afterMs: number, period: IntradayPeriod, securitySymbol: string): number {
-    const durationMs = intradayPeriodConfigs[period].durationMs;
-    const durationMinutes = Math.max(1, Math.round(durationMs / 60_000));
+  function chinaDateKey(timeMs: number): number {
+    const shifted = new Date(timeMs + 8 * 3600 * 1000);
+    return shifted.getUTCFullYear() * 10_000 + (shifted.getUTCMonth() + 1) * 100 + shifted.getUTCDate();
+  }
+
+  function formatChinaDayClock(timeMs: number): string {
+    const shifted = new Date(timeMs + 8 * 3600 * 1000);
+    const weekdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+    return `${weekdays[shifted.getUTCDay()]} ${formatChinaClock(timeMs)}`;
+  }
+
+  function isIntradaySessionTime(timeMs: number, securitySymbol: string): boolean {
+    if (isForexSymbol(securitySymbol)) return isForexActiveAt(securitySymbol, timeMs);
+    if (!/^(SH|SZ|BJ)\./.test(securitySymbol)) return true;
+    const shifted = new Date(timeMs + 8 * 3600 * 1000);
+    const weekday = shifted.getUTCDay();
+    if (weekday === 0 || weekday === 6) return false;
+    const minute = shifted.getUTCHours() * 60 + shifted.getUTCMinutes();
+    return (minute >= 9 * 60 + 30 && minute < 11 * 60 + 30) || (minute >= 13 * 60 && minute < 15 * 60);
+  }
+
+  function nextTimeframeCandleEnd(afterMs: number, period: Timeframe, securitySymbol: string): number {
+    const durationMs = timeframeConfigs[period].durationMs;
+    if (isForexSymbol(securitySymbol)) {
+      return nextForexCandleEnd(securitySymbol, afterMs, durationMs);
+    }
     if (!/^(SH|SZ|BJ)\./.test(securitySymbol)) {
       return afterMs + durationMs;
     }
@@ -507,11 +913,19 @@
       const chinaWeekday = new Date(utcDateMidnight).getUTCDay();
       if (chinaWeekday === 0 || chinaWeekday === 6) continue;
       const chinaMidnightMs = utcDateMidnight - 8 * 3600 * 1000;
-      for (const [sessionStart, sessionEnd] of sessions) {
-        for (let minute = sessionStart; minute < sessionEnd; minute += durationMinutes) {
-          const candidate = chinaMidnightMs + minute * 60_000;
-          if (candidate > afterMs + 1_000) return candidate;
+      for (const [sessionStartMinute, sessionEndMinute] of sessions) {
+        const sessionStart = chinaMidnightMs + sessionStartMinute * 60_000;
+        const sessionEnd = chinaMidnightMs + sessionEndMinute * 60_000;
+        if (afterMs >= sessionEnd) continue;
+        if (durationMs >= 2 * 60 * 60_000 && afterMs < sessionEnd) {
+          if (sessionEnd > afterMs + 200) return sessionEnd;
+          continue;
         }
+        const base = Math.max(afterMs, sessionStart);
+        const elapsed = Math.max(0, base - sessionStart);
+        const steps = Math.floor(elapsed / durationMs) + 1;
+        const candidate = sessionStart + steps * durationMs;
+        if (candidate > afterMs + 200 && candidate <= sessionEnd) return candidate;
       }
     }
     return afterMs + durationMs;
@@ -534,12 +948,15 @@
   }
 
   function handleRealtimeEvent(event: RealtimeEvent) {
-    events = [event, ...events].slice(0, 10);
+    const klinePeriod = event.kind === 'kline' ? pushedTimeframe(event.payload) : null;
+    if (event.kind !== 'kline' || klinePeriod === selectedTimeframe) {
+      events = [event, ...events].slice(0, 10);
+    }
     if (event.orderflow) {
       liveOrderflow = event.orderflow;
     }
     if (event.kind === 'kline' && analysis) {
-      updateMinuteCandles(event.payload);
+      updateTimeframeCandles(event.payload);
     }
     if (event.kind === 'orderbook') {
       liveOrderBook = parseOrderBookPayload(event.payload) ?? liveOrderBook;
@@ -552,6 +969,11 @@
     if (event.kind === 'status' && event.message.includes('已停止')) {
       realtimeRunning = false;
     }
+  }
+
+  function pushedTimeframe(payload: unknown): Timeframe | null {
+    const value = (payload as { data?: { period?: unknown } } | null)?.data?.period;
+    return typeof value === 'string' && isTimeframe(value) ? value : null;
   }
 
   function parseOrderBookPayload(payload: unknown): OrderBookSnapshot | null {
@@ -592,18 +1014,21 @@
     };
   }
 
-  function updateMinuteCandles(payload: unknown) {
+  function updateTimeframeCandles(payload: unknown) {
     if (!analysis) return;
     const data = (payload as { data?: { period?: string; kl_list?: unknown[]; kline_list?: unknown[] } } | null)?.data;
     const list = data?.kl_list ?? data?.kline_list;
     if (!Array.isArray(list) || list.length === 0) return;
-    const period: IntradayPeriod = data?.period === '1m' ? '1m' : data?.period === '15m' ? '15m' : '5m';
-    const next = [...(intradayCandles[period] ?? [])];
+    const periodValue = data?.period;
+    if (typeof periodValue !== 'string' || !isTimeframe(periodValue)) return;
+    const period = periodValue;
+    const next = [...(timeframeCandles[period] ?? [])];
     for (const raw of list) {
       const item = raw as Record<string, number>;
+      const timeKey = item.time_ms ?? item.time_key ?? 0;
       const candle: Candle = {
-        time_key: item.time_ms ?? item.time_key ?? 0,
-        date: 0,
+        time_key: timeKey,
+        date: tradingDateKey(normalizedSymbol, timeKey),
         open: item.open_price ?? item.open ?? 0,
         high: item.high_price ?? item.high ?? 0,
         low: item.low_price ?? item.low ?? 0,
@@ -621,14 +1046,23 @@
     }
     next.sort((a, b) => a.time_key - b.time_key);
     const trimmed = next.slice(-370);
-    intradayCandles = { ...intradayCandles, [period]: trimmed };
+    timeframeCandles = { ...timeframeCandles, [period]: trimmed };
+    if (timeframeErrors[period]) timeframeErrors = { ...timeframeErrors, [period]: '' };
     if (period === '5m') {
       analysis = { ...analysis, minute_candles: trimmed };
+    } else if (period === '1D') {
+      analysis = { ...analysis, daily_candles: trimmed };
+    } else if (period === '1M') {
+      analysis = { ...analysis, monthly_candles: trimmed };
     }
   }
 
   function toggleOverlay(key: string) {
     overlayToggles = { ...overlayToggles, [key]: !overlayToggles[key] };
+  }
+
+  function displayPrice(value: number | null | undefined): string {
+    return formatPrice(value, priceDigits);
   }
 
   function scoreClass(score: number): string {
@@ -655,7 +1089,11 @@
   }
 
   function combineOverallScores(payload: AnalysisPayload): Pick<AnalysisPayload, 'overall_score' | 'overall_state' | 'summary'> {
-    const score = Math.round((payload.monthly.score * 0.2 + payload.quant.direction_score * 0.3 + payload.intraday.score * 0.3 + payload.capital.score * 0.2) * 100) / 100;
+    const includeCapital = supportsCapitalFlow(payload.symbol);
+    const weights = includeCapital
+      ? { monthly: 0.2, quant: 0.3, intraday: 0.3, capital: 0.2 }
+      : { monthly: 0.25, quant: 0.375, intraday: 0.375, capital: 0 };
+    const score = Math.round((payload.monthly.score * weights.monthly + payload.quant.direction_score * weights.quant + payload.intraday.score * weights.intraday + payload.capital.score * weights.capital) * 100) / 100;
     const state = score >= 30
       ? '多周期共振偏多'
       : score >= 12
@@ -665,15 +1103,20 @@
           : score <= -12
             ? '谨慎偏空'
             : '震荡 / 分歧';
+    const summary = [
+      `月线结构贡献 ${(payload.monthly.score * weights.monthly).toFixed(1)} 分`,
+      `日线量化贡献 ${(payload.quant.direction_score * weights.quant).toFixed(1)} 分`,
+      `5分钟基准趋势贡献 ${(payload.intraday.score * weights.intraday).toFixed(1)} 分`
+    ];
+    if (includeCapital) {
+      summary.push(`资金确认贡献 ${(payload.capital.score * weights.capital).toFixed(1)} 分`);
+    } else {
+      summary.push('资金数据不适用，权重已分配给价格行为');
+    }
     return {
       overall_score: score,
       overall_state: state,
-      summary: [
-        `月线结构贡献 ${(payload.monthly.score * 0.2).toFixed(1)} 分`,
-        `日线量化贡献 ${(payload.quant.direction_score * 0.3).toFixed(1)} 分`,
-        `分钟趋势贡献 ${(payload.intraday.score * 0.3).toFixed(1)} 分`,
-        `资金确认贡献 ${(payload.capital.score * 0.2).toFixed(1)} 分`
-      ]
+      summary
     };
   }
 
@@ -725,12 +1168,12 @@
           id="symbol"
           bind:value={symbol}
           on:blur={normalizeInput}
-          placeholder="588170 或 SH.588170"
+          placeholder="588170、SH.588170 或 XAUUSD"
           spellcheck="false"
         />
         <div class="normalized">{normalizedSymbol}</div>
       </div>
-      <div class="hint">参考标的：科创半导体华夏 ETF</div>
+      <div class="hint">支持 A 股 / ETF 与 FX 外汇贵金属；XAUUSD 自动识别为 FX.XAUUSD</div>
     </div>
     <div class="actions">
       <button class="primary large" disabled={loading} on:click={loadAnalysis}>
@@ -765,91 +1208,137 @@
         {#each analysis.summary as line}
           <div>{line}</div>
         {/each}
+        {#if forexMode}
+          <div class="subdued">外汇 / 贵金属模式：无成交量、逐笔与资金流；分析以多周期价格行为为主。</div>
+        {/if}
       </div>
     </section>
 
     <div class="dashboard-grid timeframe-grid">
-      <section class="panel chart-panel wide">
+      <section class="panel chart-panel wide" id="intraday-section">
         <div class="panel-header">
           <div>
-            <div class="eyebrow">Intraday Price Action</div>
-            <h3>{intradayPeriodConfigs[selectedIntradayPeriod].label}局部趋势</h3>
+            <div class="eyebrow">Multi-timeframe Price Action</div>
+            <h3>{activeTimeframeConfig.label} K 线</h3>
           </div>
           <div class="intraday-header-tools">
-            <div class="period-switch" aria-label="分钟周期切换">
-              {#each intradayPeriodOrder as period}
-                <button type="button" class:active={selectedIntradayPeriod === period} on:click={() => selectIntradayPeriod(period)}>
-                  {period}
+            <button type="button" class="mini-action" disabled={timeframeLoading[selectedTimeframe] || demoMode} on:click={refreshSelectedTimeframe}>
+              {timeframeLoading[selectedTimeframe] ? '刷新中…' : '刷新'}
+            </button>
+            {#if timeframeAnalysis}
+              <div class="pill {scoreClass(timeframeAnalysis.score)}">{timeframeAnalysis.state} · {timeframeAnalysis.score}</div>
+            {:else}
+              <div class="pill neutral">{timeframeAnalysisPending ? 'PA 分析中…' : '等待数据'}</div>
+            {/if}
+          </div>
+        </div>
+        <div class="timeframe-strip" aria-label="K 线周期一览">
+          {#each timeframeGroups as group}
+            <div class="timeframe-group">
+              <span>{group.label}</span>
+              {#each group.items as item}
+                <button
+                  type="button"
+                  class:active={selectedTimeframe === item.key}
+                  class:loading={timeframeLoading[item.key]}
+                  title={`${item.label} K 线；${item.pushPeriod ? '已接入实时推送，首次选择才请求 REST' : '秒级按需低频刷新，避免频繁调用 API'}`}
+                  on:click={() => selectTimeframe(item.key)}
+                >
+                  {item.shortLabel}
+                  {#if timeframeNetworkLoaded[item.key]}<i></i>{/if}
                 </button>
               {/each}
             </div>
-            <button type="button" class="mini-action" disabled={intradayLoading || demoMode} on:click={() => { void refreshIntradayCandles(); void refreshOrderBookSnapshot(); }}>
-              {intradayLoading ? '刷新中…' : '刷新'}
-            </button>
-            <div class="pill {scoreClass(analysis.intraday.score)}">{analysis.intraday.state} · {analysis.intraday.score}</div>
-          </div>
+          {/each}
         </div>
         <CandleChart
-          candles={activeIntradayCandles}
-          height={350}
-          intraday={true}
-          overlays={minuteChartOverlays.lines}
-          markers={minuteChartOverlays.markers}
-          visibleBars={intradayPeriodConfigs[selectedIntradayPeriod].visibleBars}
-          resetKey={`${analysis.symbol}-${selectedIntradayPeriod}`}
-          statusText={intradayCountdown}
-          orderBook={liveOrderBook}
-          multiDayVolume={true}
-          showSessionOpenLine={overlayToggles['5m:session-open'] ?? false}
-          showPreviousCloseLine={overlayToggles['5m:prev-close'] ?? false}
+          candles={activeTimeframeCandles}
+          height={430}
+          intraday={activeTimeframeConfig.subdaily}
+          overlays={timeframeChartOverlays.lines}
+          markers={timeframeChartOverlays.markers}
+          visibleBars={activeTimeframeConfig.visibleBars}
+          resetKey={`${analysis.symbol}-${selectedTimeframe}`}
+          countdownText={activeTimeframeConfig.subdaily ? timeframeCountdown : ''}
+          orderBook={activeTimeframeConfig.subdaily && orderBookSupported ? liveOrderBook : null}
+          multiDayVolume={volumeSupported && activeTimeframeConfig.subdaily}
+          showVolume={volumeSupported}
+          priceDigits={priceDigits}
+          symbol={analysis.symbol}
+          reserveOrderBookSpace={activeTimeframeConfig.subdaily && orderBookSupported}
+          showSessionOpenLine={activeTimeframeConfig.subdaily && (overlayToggles['5m:session-open'] ?? false)}
+          showPreviousCloseLine={activeTimeframeConfig.subdaily && (overlayToggles['5m:prev-close'] ?? false)}
+          secondsVisible={isSubminuteTimeframe(selectedTimeframe)}
+          viewScaleKey={`${analysis.symbol}-${selectedTimeframe}`}
         />
-        {#if orderBookError}
-          <div class="inline-warning">{orderBookError}</div>
-        {:else if !liveOrderBook}
-          <div class="book-inline-status">等待买一 / 卖一盘口数据；获取成功后会直接叠加到 K 线右侧。</div>
+        {#if activeTimeframeConfig.subdaily}
+          {#if !orderBookSupported}
+            <div class="book-inline-status">该市场不提供盘口 / 逐笔委托数据；K 线仍通过 WebSocket 实时更新。</div>
+          {:else if orderBookError}
+            <div class="inline-warning">{orderBookError}</div>
+          {:else if !liveOrderBook}
+            <div class="book-inline-status">等待买一 / 卖一盘口数据；获取成功后会直接叠加到 K 线右侧。</div>
+          {/if}
         {/if}
-        {#if intradayLoadError}
-          <div class="inline-warning">{intradayLoadError}</div>
+        {#if timeframeErrors[selectedTimeframe]}
+          <div class="inline-warning">{timeframeErrors[selectedTimeframe]}</div>
+        {:else if !timeframeLoading[selectedTimeframe] && activeTimeframeCandles.length === 0}
+          <div class="book-inline-status">该周期暂无数据；秒级 K 线取决于市场、品类和行情权限。已加载周期只缓存当前标的，切换时不会重复请求。</div>
         {/if}
       </section>
 
       <aside class="panel analysis-panel">
         <div class="panel-header compact">
-          <h3>分钟价格行为</h3>
-          <span class="confidence">置信度 {analysis.intraday.confidence}</span>
+          <h3>{activeTimeframeConfig.label}价格行为</h3>
+          <span class="confidence">{timeframeAnalysisPending ? '异步分析中' : `置信度 ${timeframeAnalysis?.confidence ?? '--'}`}</span>
         </div>
-        <div class="metric-grid">
-          <div><span>结构</span><strong>{analysis.intraday.structure}</strong></div>
-          <div>
-            <span>收盘 / 较开盘</span>
-            <strong>
-              {formatPrice(activeSessionStats?.close ?? analysis.intraday.close)}
-              {#if activeSessionStats}
-                <em class={signedClass(activeSessionStats.pct)}> / {activeSessionStats.pct >= 0 ? '+' : ''}{activeSessionStats.pct.toFixed(2)}%</em>
+        {#if timeframeAnalysis}
+          <div class="metric-grid">
+            <div><span>结构</span><strong>{timeframeAnalysis.structure}</strong></div>
+            <div>
+              <span>收盘 / 较开盘</span>
+              <strong>
+                {displayPrice(activeSessionStats?.close ?? timeframeAnalysis.close)}
+                {#if activeSessionStats && activeTimeframeConfig.subdaily}
+                  <em class={signedClass(activeSessionStats.pct)}> / {activeSessionStats.pct >= 0 ? '+' : ''}{activeSessionStats.pct.toFixed(2)}%</em>
+                {/if}
+              </strong>
+            </div>
+            {#if activeTimeframeConfig.subdaily}
+              {#if volumeSupported}
+                <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:vwap']} on:click={() => toggleOverlay('5m:vwap')}>
+                  <span>VWAP · 点击画线</span><strong>{displayPrice(timeframeAnalysis.vwap)}</strong>
+                </button>
+                <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:vwap']} on:click={() => toggleOverlay('5m:vwap')}>
+                  <span>偏离 VWAP · 点击画线</span><strong class={signedClass(timeframeAnalysis.vwap_distance_pct)}>{formatPercent(timeframeAnalysis.vwap_distance_pct)}</strong>
+                </button>
+              {:else}
+                <div><span>VWAP / 量能</span><strong>不适用</strong></div>
               {/if}
-            </strong>
+            {/if}
+            <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:ma']} on:click={() => toggleOverlay('5m:ma')}>
+              <span>MA9 / MA21 · 点击画线</span><strong>{displayPrice(timeframeAnalysis.ma_fast)} / {displayPrice(timeframeAnalysis.ma_slow)}</strong>
+            </button>
+            {#if volumeSupported}
+              <div><span>量能比</span><strong>{timeframeAnalysis.volume_ratio?.toFixed(2) ?? '--'}x</strong></div>
+            {/if}
+            <div><span>RSI14</span><strong>{timeframeAnalysis.rsi14?.toFixed(1) ?? '--'}</strong></div>
+            <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:range']} on:click={() => toggleOverlay('5m:range')}>
+              <span>20根高低点 · 点击画线</span><strong>{timeframeAnalysis.breakout ? '突破' : timeframeAnalysis.breakdown ? '跌破' : '无'}</strong>
+            </button>
           </div>
-          <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:vwap']} on:click={() => toggleOverlay('5m:vwap')}>
-            <span>VWAP · 点击画线</span><strong>{formatPrice(analysis.intraday.vwap)}</strong>
-          </button>
-          <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:vwap']} on:click={() => toggleOverlay('5m:vwap')}>
-            <span>偏离 VWAP · 点击画线</span><strong class={signedClass(analysis.intraday.vwap_distance_pct)}>{formatPercent(analysis.intraday.vwap_distance_pct)}</strong>
-          </button>
-          <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:ma']} on:click={() => toggleOverlay('5m:ma')}>
-            <span>MA9 / MA21 · 点击画线</span><strong>{formatPrice(analysis.intraday.ma_fast)} / {formatPrice(analysis.intraday.ma_slow)}</strong>
-          </button>
-          <div><span>量能比</span><strong>{analysis.intraday.volume_ratio?.toFixed(2) ?? '--'}x</strong></div>
-          <div><span>RSI14</span><strong>{analysis.intraday.rsi14?.toFixed(1) ?? '--'}</strong></div>
-          <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:range']} on:click={() => toggleOverlay('5m:range')}>
-            <span>20根高低点 · 点击画线</span><strong>{analysis.intraday.breakout ? '突破' : analysis.intraday.breakdown ? '跌破' : '无'}</strong>
-          </button>
-        </div>
+        {:else}
+          <div class="empty-state pa-loading">
+            {activeTimeframeCandles.length ? '正在异步计算当前周期 PA 结构…' : '等待当前周期 K 线数据…'}
+          </div>
+        {/if}
         <div class="overlay-control-row">
           <span>自动标记</span>
           <button type="button" class:active={overlayToggles['5m:triangle']} on:click={() => toggleOverlay('5m:triangle')}>三角</button>
           <button type="button" class:active={overlayToggles['5m:channel']} on:click={() => toggleOverlay('5m:channel')}>通道</button>
           <button type="button" class:active={overlayToggles['5m:fibonacci']} on:click={() => toggleOverlay('5m:fibonacci')}>斐波那契</button>
           <button type="button" class:active={overlayToggles['5m:pa']} on:click={() => toggleOverlay('5m:pa')}>PA标注</button>
+          <button type="button" class:active={overlayToggles['5m:compact-labels']} on:click={() => toggleOverlay('5m:compact-labels')} title="保留关键标记，隐藏重复或低优先级文字">简洁</button>
           <PriceActionHelp />
         </div>
         <div class="overlay-control-row">
@@ -857,11 +1346,16 @@
           <button type="button" class:active={overlayToggles['5m:session-open']} on:click={() => toggleOverlay('5m:session-open')}>开盘价</button>
           <button type="button" class:active={overlayToggles['5m:prev-close']} on:click={() => toggleOverlay('5m:prev-close')}>昨收价</button>
         </div>
-        <h4>证据</h4>
-        <ul>{#each analysis.intraday.evidence as item}<li>{item}</li>{/each}</ul>
-        {#if analysis.intraday.risks.length}
-          <h4>风险</h4>
-          <ul class="risk">{#each analysis.intraday.risks as item}<li>{item}</li>{/each}</ul>
+        {#if timeframeOverlayPending}
+          <div class="subdued overlay-pending">PA 标注异步计算中，切换周期不会阻塞界面。</div>
+        {/if}
+        {#if timeframeAnalysis}
+          <h4>证据</h4>
+          <ul>{#each timeframeAnalysis.evidence as item}<li>{item}</li>{/each}</ul>
+          {#if timeframeAnalysis.risks.length}
+            <h4>风险</h4>
+            <ul class="risk">{#each timeframeAnalysis.risks as item}<li>{item}</li>{/each}</ul>
+          {/if}
         {/if}
       </aside>
     </div>
@@ -880,10 +1374,14 @@
         {#if analysis.quant.available && completedDailyCandles(analysis).length}
           <CandleChart
             candles={completedDailyCandles(analysis)}
-            height={310}
+            height={380}
             intraday={false}
             overlays={dailyChartOverlays.lines}
             markers={dailyChartOverlays.markers}
+            showVolume={volumeSupported}
+            priceDigits={priceDigits}
+            symbol={analysis.symbol}
+            viewScaleKey={`${analysis.symbol}-quant-daily`}
           />
         {:else}
           <div class="empty-state quant-empty">完整日线样本不足，量化面板暂不可用。</div>
@@ -981,10 +1479,14 @@
         </div>
         <CandleChart
           candles={analysis.monthly_candles}
-          height={350}
+          height={400}
           intraday={false}
           overlays={monthlyChartOverlays.lines}
           markers={monthlyChartOverlays.markers}
+          showVolume={volumeSupported}
+          priceDigits={priceDigits}
+          symbol={analysis.symbol}
+          viewScaleKey={`${analysis.symbol}-monthly-panel`}
         />
       </section>
 
@@ -1001,10 +1503,10 @@
           <div><span>最大回撤</span><strong class="negative">{formatPercent(analysis.monthly.max_drawdown_pct)}</strong></div>
           <div><span>区间位置</span><strong>{formatPercent(analysis.monthly.position_in_range_pct, 0)}</strong></div>
           <button type="button" class="metric-card clickable" class:active={overlayToggles['m:ma']} on:click={() => toggleOverlay('m:ma')}>
-            <span>MA3 / MA6 · 点击画线</span><strong>{formatPrice(analysis.monthly.ma3)} / {formatPrice(analysis.monthly.ma6)}</strong>
+            <span>MA3 / MA6 · 点击画线</span><strong>{displayPrice(analysis.monthly.ma3)} / {displayPrice(analysis.monthly.ma6)}</strong>
           </button>
           <button type="button" class="metric-card clickable" class:active={overlayToggles['m:support']} on:click={() => toggleOverlay('m:support')}>
-            <span>支撑 / 压力 · 点击画线</span><strong>{formatPrice(analysis.monthly.support)} / {formatPrice(analysis.monthly.resistance)}</strong>
+            <span>支撑 / 压力 · 点击画线</span><strong>{displayPrice(analysis.monthly.support)} / {displayPrice(analysis.monthly.resistance)}</strong>
           </button>
         </div>
         <div class="overlay-control-row">
@@ -1066,7 +1568,8 @@
       </div>
     </section>
 
-    <section class="capital-grid">
+    <section class="capital-grid" class:single-column={!capitalSupported}>
+      {#if capitalSupported}
       <div class="panel capital-panel">
         <div class="panel-header">
           <div>
@@ -1099,6 +1602,7 @@
           <details class="errors"><summary>接口错误详情</summary>{#each analysis.capital.errors as item}<p>{item}</p>{/each}</details>
         {/if}
       </div>
+      {/if}
 
       <div class="panel realtime-panel">
         <div class="panel-header compact">
@@ -1106,7 +1610,7 @@
           <span class:online={realtimeRunning} class="realtime-dot">{realtimeRunning ? '运行中' : '未运行'}</span>
         </div>
         {#if liveOrderflow}
-          <div class="live-price">{formatPrice(liveOrderflow.last_price)}</div>
+          <div class="live-price">{displayPrice(liveOrderflow.last_price)}</div>
           <div class="metric-grid single">
             <div><span>Tick 数</span><strong>{liveOrderflow.tick_count}</strong></div>
             <div><span>主动买占比</span><strong>{formatPercent(liveOrderflow.active_buy_ratio, 1)}</strong></div>
@@ -1115,8 +1619,10 @@
             <div><span>净主动额</span><strong class={signedClass(liveOrderflow.net_amount)}>{formatAmount(liveOrderflow.net_amount)}</strong></div>
             <div><span>更新时间</span><strong>{formatTime(liveOrderflow.updated_at)}</strong></div>
           </div>
-        {:else}
+        {:else if capitalSupported}
           <div class="empty-state">启动实时后，这里显示 WebSocket 逐笔主动买卖统计。</div>
+        {:else}
+          <div class="empty-state">外汇 / 贵金属无逐笔成交与资金流权限；实时 K 线事件仍显示在下方日志。</div>
         {/if}
         <h4>连接日志</h4>
         <div class="event-log">
@@ -1135,8 +1641,8 @@
     </section>
   {:else if !loading}
     <section class="welcome panel">
-      <h2>从 588170 开始验证</h2>
-      <p>先授权富途账号，然后点击“加载并分析”。如果暂时没有 Token，也可以点击“演示数据”查看界面布局。</p>
+      <h2>从 588170 或 XAUUSD 开始验证</h2>
+      <p>先授权富途账号，输入 A 股 / ETF 代码或 XAUUSD 等外汇贵金属代码，然后点击“加载并分析”。如果暂时没有 Token，也可以点击“演示数据”查看界面布局。</p>
     </section>
   {/if}
 
@@ -1181,11 +1687,11 @@
         <div><span>抓取时间</span><strong>{formatTime(sectorData.generated_at)}</strong></div>
       </div>
 
-      <div class="sector-series-block">
+      <div id="sector-series" class="sector-series-block">
         <div class="sector-series-head">
           <div>
             <h4>全板块分钟净额走势</h4>
-            <span>开盘后每 1 分钟采样，仅展示净流入 / 净流出数值</span>
+            <span>开盘后每 1 分钟采样；右端标注净流入 / 净流出前三，极端值按对数压缩</span>
           </div>
           {#if sectorSeries}<em>{formatTime(sectorSeries.last_time_ms)} 更新</em>{/if}
         </div>

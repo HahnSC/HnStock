@@ -1,4 +1,4 @@
-import type { Candle, ChartMarker, ChartOverlayLine, ChartOverlayPoint } from './types';
+import type { Candle, ChartMarker, ChartOverlayLine, ChartOverlayPoint, Timeframe } from './types';
 
 export interface ChartOverlayBundle {
   lines: ChartOverlayLine[];
@@ -21,7 +21,13 @@ export function candleDateKey(candle: Candle): number {
   );
 }
 
-export function buildMinuteOverlays(candles: Candle[], enabled: EnabledOverlays): ChartOverlayBundle {
+export function completedPriceActionCandles(candles: Candle[], now: number): Candle[] {
+  const latest = candles.at(-1);
+  if (!latest) return candles;
+  return latest.time_key > now ? candles.slice(0, -1) : candles;
+}
+
+export function buildMinuteOverlays(candles: Candle[], enabled: EnabledOverlays, priceActionCandles: Candle[] = candles): ChartOverlayBundle {
   const lines: ChartOverlayLine[] = [];
   const markers: ChartMarker[] = [];
   if (enabled['5m:vwap']) pushLine(lines, sessionVwapOverlay(candles));
@@ -30,14 +36,19 @@ export function buildMinuteOverlays(candles: Candle[], enabled: EnabledOverlays)
     pushLine(lines, movingAverageOverlay(candles, 21, '5m-ma21', 'MA21', '#f59e0b'));
   }
   if (enabled['5m:range']) lines.push(...recentRangeOverlays(candles, '5m'));
-  if (enabled['5m:triangle']) pushPattern(lines, markers, triangleOverlay(candles, '5m', 112, 2));
+  if (enabled['5m:triangle']) pushPattern(lines, markers, triangleOverlay(priceActionCandles, '5m', 112, 2));
   if (enabled['5m:channel']) pushPattern(lines, markers, regressionChannelOverlay(candles, '5m', 88));
-  if (enabled['5m:fibonacci']) pushPattern(lines, markers, fibonacciOverlay(candles, '5m', 120));
-  if (enabled['5m:pa']) pushPattern(lines, markers, priceActionOverlay(candles, '5m', 112, 2));
+  const compactLabels = enabled['5m:compact-labels'] === true;
+  if (enabled['5m:fibonacci']) pushPattern(lines, markers, fibonacciOverlay(candles, '5m', 120, compactLabels));
+  if (enabled['5m:pa']) pushPattern(lines, markers, priceActionOverlay(priceActionCandles, '5m', 112, 2, compactLabels));
   return { lines, markers };
 }
 
-export function buildDailyOverlays(candles: Candle[], enabled: EnabledOverlays): ChartOverlayBundle {
+export function buildDailyOverlays(
+  candles: Candle[],
+  enabled: EnabledOverlays,
+  priceActionCandles: Candle[] = candles
+): ChartOverlayBundle {
   const lines: ChartOverlayLine[] = [];
   const markers: ChartMarker[] = [];
   if (enabled['d:ma']) {
@@ -46,10 +57,10 @@ export function buildDailyOverlays(candles: Candle[], enabled: EnabledOverlays):
   }
   if (enabled['d:bollinger']) lines.push(...bollingerOverlays(candles));
   if (enabled['d:donchian']) lines.push(...donchianOverlays(candles));
-  if (enabled['d:triangle']) pushPattern(lines, markers, triangleOverlay(candles, 'd', 140, 3));
+  if (enabled['d:triangle']) pushPattern(lines, markers, triangleOverlay(priceActionCandles, 'd', 140, 3));
   if (enabled['d:channel']) pushPattern(lines, markers, regressionChannelOverlay(candles, 'd', 120));
   if (enabled['d:fibonacci']) pushPattern(lines, markers, fibonacciOverlay(candles, 'd', 160));
-  if (enabled['d:pa']) pushPattern(lines, markers, priceActionOverlay(candles, 'd', 150, 3));
+  if (enabled['d:pa']) pushPattern(lines, markers, priceActionOverlay(priceActionCandles, 'd', 150, 3));
   return { lines, markers };
 }
 
@@ -57,7 +68,8 @@ export function buildMonthlyOverlays(
   candles: Candle[],
   enabled: EnabledOverlays,
   support: number | null,
-  resistance: number | null
+  resistance: number | null,
+  priceActionCandles: Candle[] = candles
 ): ChartOverlayBundle {
   const lines: ChartOverlayLine[] = [];
   const markers: ChartMarker[] = [];
@@ -70,10 +82,60 @@ export function buildMonthlyOverlays(
     pushLine(lines, horizontalOverlay(candles, support, 'm-support', '月线支撑', '#4ade80', 'dashed'));
     pushLine(lines, horizontalOverlay(candles, resistance, 'm-resistance', '月线压力', '#f87171', 'dashed'));
   }
-  if (enabled['m:triangle']) pushPattern(lines, markers, triangleOverlay(candles, 'm', 32, 1));
+  if (enabled['m:triangle']) pushPattern(lines, markers, triangleOverlay(priceActionCandles, 'm', 32, 1));
   if (enabled['m:channel']) pushPattern(lines, markers, regressionChannelOverlay(candles, 'm', 30));
   if (enabled['m:fibonacci']) pushPattern(lines, markers, fibonacciOverlay(candles, 'm', 48));
-  if (enabled['m:pa']) pushPattern(lines, markers, priceActionOverlay(candles, 'm', 36, 1));
+  if (enabled['m:pa']) pushPattern(lines, markers, priceActionOverlay(priceActionCandles, 'm', 36, 1));
+  return { lines, markers };
+}
+
+export function buildTimeframeOverlays(
+  candles: Candle[],
+  enabled: EnabledOverlays,
+  priceActionCandles: Candle[],
+  timeframe: Timeframe
+): ChartOverlayBundle {
+  const lines: ChartOverlayLine[] = [];
+  const markers: ChartMarker[] = [];
+  const compactLabels = enabled['5m:compact-labels'] === true;
+  const subdaily = timeframe !== '1D' && timeframe !== '1W' && timeframe !== '1M' && timeframe !== '1Q' && timeframe !== '1Y';
+
+  if (subdaily) {
+    if (enabled['5m:vwap']) pushLine(lines, sessionVwapOverlay(candles));
+    if (enabled['5m:ma']) {
+      pushLine(lines, movingAverageOverlay(candles, 9, 'tf-ma9', 'MA9', '#38bdf8'));
+      pushLine(lines, movingAverageOverlay(candles, 21, 'tf-ma21', 'MA21', '#f59e0b'));
+    }
+    if (enabled['5m:range']) lines.push(...recentRangeOverlays(candles, 'tf'));
+    if (enabled['5m:triangle']) pushPattern(lines, markers, triangleOverlay(priceActionCandles, `tf-${timeframe}`, 112, 2));
+    if (enabled['5m:channel']) pushPattern(lines, markers, regressionChannelOverlay(candles, `tf-${timeframe}`, 88));
+    if (enabled['5m:fibonacci']) pushPattern(lines, markers, fibonacciOverlay(candles, `tf-${timeframe}`, 120, compactLabels));
+    if (enabled['5m:pa']) pushPattern(lines, markers, priceActionOverlay(priceActionCandles, `tf-${timeframe}`, 112, 2, compactLabels));
+    return { lines, markers };
+  }
+
+  if (timeframe === '1D') {
+    if (enabled['5m:ma']) {
+      pushLine(lines, movingAverageOverlay(candles, 9, 'tf-ma9', 'MA9', '#38bdf8'));
+      pushLine(lines, movingAverageOverlay(candles, 21, 'tf-ma21', 'MA21', '#f59e0b'));
+    }
+    if (enabled['5m:range']) lines.push(...recentRangeOverlays(candles, 'tf'));
+    if (enabled['5m:triangle']) pushPattern(lines, markers, triangleOverlay(priceActionCandles, 'tf-1D', 140, 3));
+    if (enabled['5m:channel']) pushPattern(lines, markers, regressionChannelOverlay(candles, 'tf-1D', 120));
+    if (enabled['5m:fibonacci']) pushPattern(lines, markers, fibonacciOverlay(candles, 'tf-1D', 160, compactLabels));
+    if (enabled['5m:pa']) pushPattern(lines, markers, priceActionOverlay(priceActionCandles, 'tf-1D', 150, 3, compactLabels));
+    return { lines, markers };
+  }
+
+  if (enabled['5m:ma']) {
+    pushLine(lines, movingAverageOverlay(candles, 9, 'tf-ma9', 'MA9', '#38bdf8'));
+    pushLine(lines, movingAverageOverlay(candles, 21, 'tf-ma21', 'MA21', '#f59e0b'));
+  }
+  if (enabled['5m:range']) lines.push(...recentRangeOverlays(candles, 'tf'));
+  if (enabled['5m:triangle']) pushPattern(lines, markers, triangleOverlay(priceActionCandles, `tf-${timeframe}`, 32, 1));
+  if (enabled['5m:channel']) pushPattern(lines, markers, regressionChannelOverlay(candles, `tf-${timeframe}`, 30));
+  if (enabled['5m:fibonacci']) pushPattern(lines, markers, fibonacciOverlay(candles, `tf-${timeframe}`, 48, compactLabels));
+  if (enabled['5m:pa']) pushPattern(lines, markers, priceActionOverlay(priceActionCandles, `tf-${timeframe}`, 36, 1, compactLabels));
   return { lines, markers };
 }
 
@@ -103,7 +165,13 @@ function makeLine(
   lineStyle: 'solid' | 'dashed' | 'dotted' = 'solid',
   lineWidth = 1
 ): ChartOverlayLine | null {
-  const valid = points.filter((item) => Number.isFinite(item.value) && item.time_key > 0);
+  const valid: ChartOverlayPoint[] = [];
+  for (const item of points) {
+    if (!Number.isFinite(item.value) || item.time_key <= 0) continue;
+    const previous = valid[valid.length - 1];
+    if (previous && previous.time_key === item.time_key && previous.date === item.date) continue;
+    valid.push(item);
+  }
   if (valid.length < 2) return null;
   return {
     key,
@@ -282,52 +350,120 @@ function triangleOverlay(candles: Candle[], prefix: string, lookback: number, pi
   const window = candles.slice(start);
   if (window.length < 18) return null;
   const pivots = findPivots(window, pivotWidth);
-  const highs = pivots.filter((item) => item.type === 'high').slice(-2);
-  const lows = pivots.filter((item) => item.type === 'low').slice(-2);
+  const highs = pivots.filter((item) => item.type === 'high').slice(-3);
+  const lows = pivots.filter((item) => item.type === 'low').slice(-3);
   if (highs.length < 2 || lows.length < 2) return null;
-  const h1 = highs[0]!;
-  const h2 = highs[1]!;
-  const l1 = lows[0]!;
-  const l2 = lows[1]!;
-  if (h2.index === h1.index || l2.index === l1.index) return null;
-  const upperSlope = (h2.price - h1.price) / (h2.index - h1.index);
-  const lowerSlope = (l2.price - l1.price) / (l2.index - l1.index);
-  if (upperSlope >= lowerSlope) return null;
-  const lineStart = Math.max(0, Math.min(h1.index, l1.index));
+
+  const lastHigh = highs[highs.length - 1]!;
+  const lastLow = lows[lows.length - 1]!;
+  const minPivotSpan = Math.max(5, Math.floor(window.length * 0.09));
+  if (lastHigh.index - highs[0]!.index < minPivotSpan || lastLow.index - lows[0]!.index < minPivotSpan) return null;
+
+  const upperFit = fitPivotTrendline(highs, 'high');
+  const lowerFit = fitPivotTrendline(lows, 'low');
+  if (!upperFit || !lowerFit) return null;
+
+  const lineStart = Math.max(0, Math.min(highs[0]!.index, lows[0]!.index));
   const lineEnd = window.length - 1;
-  const upperAt = (x: number) => h1.price + upperSlope * (x - h1.index);
-  const lowerAt = (x: number) => l1.price + lowerSlope * (x - l1.index);
+  const span = lineEnd - lineStart;
+  if (span < Math.max(10, Math.floor(window.length * 0.18))) return null;
+
+  const upperAt = (x: number) => upperFit.intercept + upperFit.slope * x;
+  const lowerAt = (x: number) => lowerFit.intercept + lowerFit.slope * x;
   const startWidth = upperAt(lineStart) - lowerAt(lineStart);
   const endWidth = upperAt(lineEnd) - lowerAt(lineEnd);
-  if (startWidth <= 0 || endWidth <= 0 || startWidth / endWidth < 1.12) return null;
-  const first = window[lineStart]!;
-  const last = window[lineEnd]!;
-  const midPrice = (upperAt(lineEnd) + lowerAt(lineEnd)) / 2;
-  const upperSlopePct = midPrice ? (upperSlope / midPrice) * 100 : 0;
-  const lowerSlopePct = midPrice ? (lowerSlope / midPrice) * 100 : 0;
-  const flat = 0.025;
-  const label = Math.abs(upperSlopePct) < flat && lowerSlopePct > flat
+  if (startWidth <= 0 || endWidth <= 0 || upperFit.slope >= lowerFit.slope) return null;
+
+  const ranges = window.map((item) => item.high - item.low).filter((item) => Number.isFinite(item) && item > 0);
+  const medianRange = median(ranges) ?? startWidth / 4;
+  if (startWidth < medianRange * 1.2) return null;
+  const contractionRatio = startWidth / endWidth;
+  if (contractionRatio < 1.28) return null;
+
+  const containmentTolerance = Math.max(medianRange * 0.12, startWidth * 0.03);
+  let violations = 0;
+  let containmentCount = 0;
+  for (let index = lineStart; index < lineEnd; index += 1) {
+    const candle = window[index]!;
+    containmentCount += 1;
+    if (candle.high > upperAt(index) + containmentTolerance || candle.low < lowerAt(index) - containmentTolerance) {
+      violations += 1;
+    }
+  }
+  if (!containmentCount || violations / containmentCount > 0.28) return null;
+
+  const touchTolerance = Math.max(medianRange * 0.2, startWidth * 0.06);
+  const upperTouches = highs.filter((item) => Math.abs(item.price - upperAt(item.index)) <= touchTolerance).length;
+  const lowerTouches = lows.filter((item) => Math.abs(item.price - lowerAt(item.index)) <= touchTolerance).length;
+  if (upperTouches < 2 || lowerTouches < 2) return null;
+
+  const upperMove = (upperFit.slope * span) / startWidth;
+  const lowerMove = (lowerFit.slope * span) / startWidth;
+  const flatThreshold = 0.22;
+  const upperFlat = Math.abs(upperMove) <= flatThreshold;
+  const lowerFlat = Math.abs(lowerMove) <= flatThreshold;
+  const structureLabel = upperFlat && lowerMove > flatThreshold
     ? '上升三角'
-    : upperSlopePct < -flat && Math.abs(lowerSlopePct) < flat
+    : upperMove < -flatThreshold && lowerFlat
       ? '下降三角'
-      : '对称三角';
+      : upperMove < 0 && lowerMove > 0
+        ? '对称三角'
+        : upperMove > flatThreshold && lowerMove > flatThreshold
+          ? '上升楔形'
+          : upperMove < -flatThreshold && lowerMove < -flatThreshold
+            ? '下降楔形'
+            : '收敛三角';
+
+  const first = window[lineStart]!;
+  const latest = window[lineEnd]!;
   const lines = [
-    makeLine(`${prefix}-triangle-upper`, '三角上轨', '#fbbf24', [point(first, upperAt(lineStart)), point(last, upperAt(lineEnd))], 'solid', 2),
-    makeLine(`${prefix}-triangle-lower`, '三角下轨', '#fbbf24', [point(first, lowerAt(lineStart)), point(last, lowerAt(lineEnd))], 'solid', 2)
+    makeLine(`${prefix}-triangle-upper`, '三角上轨', '#fbbf24', [point(first, upperAt(lineStart)), point(latest, upperAt(lineEnd))], 'solid', 2),
+    makeLine(`${prefix}-triangle-lower`, '三角下轨', '#fbbf24', [point(first, lowerAt(lineStart)), point(latest, lowerAt(lineEnd))], 'solid', 2)
   ].filter((item): item is ChartOverlayLine => Boolean(item));
   if (lines.length < 2) return null;
-  const markerCandle = window[Math.max(lineStart, Math.floor((window.length - 1) * 0.76))]!;
+
+  const breakoutTolerance = Math.max(medianRange * 0.06, latest.close * 0.0002);
+  const upperNow = upperAt(lineEnd);
+  const lowerNow = lowerAt(lineEnd);
+  const breakoutBase = structureLabel.includes('楔形') ? '楔形' : '三角';
+  const brokeUp = latest.close > upperNow + breakoutTolerance;
+  const brokeDown = latest.close < lowerNow - breakoutTolerance;
+  const markerIndex = brokeUp || brokeDown
+    ? lineEnd
+    : Math.max(lineStart, Math.min(lineEnd, Math.floor(lineStart + span * 0.78)));
+  const markerCandle = window[markerIndex]!;
   return {
     lines,
     markers: [{
       time_key: markerCandle.time_key,
       date: markerCandle.date,
-      position: 'aboveBar',
-      shape: 'square',
-      color: '#fbbf24',
-      text: label,
-      size: 0.8
+      position: brokeUp ? 'belowBar' : 'aboveBar',
+      shape: brokeUp || brokeDown ? (brokeUp ? 'arrowUp' : 'arrowDown') : 'square',
+      color: brokeUp ? '#f43f5e' : brokeDown ? '#10b981' : '#fbbf24',
+      text: brokeUp ? `${breakoutBase}突破` : brokeDown ? `${breakoutBase}跌破` : structureLabel,
+      size: brokeUp || brokeDown ? 0.74 : 0.8
     }]
+  };
+}
+
+function fitPivotTrendline(pivots: Pivot[], type: 'high' | 'low'): { slope: number; intercept: number } | null {
+  if (pivots.length < 2) return null;
+  const count = pivots.length;
+  const meanX = pivots.reduce((sum, item) => sum + item.index, 0) / count;
+  const meanY = pivots.reduce((sum, item) => sum + item.price, 0) / count;
+  let numerator = 0;
+  let denominator = 0;
+  for (const item of pivots) {
+    numerator += (item.index - meanX) * (item.price - meanY);
+    denominator += (item.index - meanX) ** 2;
+  }
+  if (!denominator) return null;
+  const slope = numerator / denominator;
+  if (!Number.isFinite(slope)) return null;
+  const intercepts = pivots.map((item) => item.price - slope * item.index);
+  return {
+    slope,
+    intercept: type === 'high' ? Math.max(...intercepts) : Math.min(...intercepts)
   };
 }
 
@@ -347,7 +483,7 @@ function findPivots(candles: Candle[], width: number): Pivot[] {
   return result;
 }
 
-function fibonacciOverlay(candles: Candle[], prefix: string, lookback: number): ChartOverlayBundle | null {
+function fibonacciOverlay(candles: Candle[], prefix: string, lookback: number, compactLabels = false): ChartOverlayBundle | null {
   const window = candles.slice(-lookback);
   if (window.length < 16) return null;
 
@@ -393,16 +529,18 @@ function fibonacciOverlay(candles: Candle[], prefix: string, lookback: number): 
     );
     if (line) lines.push(line);
 
-    markers.push({
-      time_key: endCandle.time_key,
-      date: endCandle.date,
-      position: 'atPriceMiddle',
-      shape: 'circle',
-      color: level.color,
-      text: `${(level.ratio * 100).toFixed(level.ratio === 0 || level.ratio === 1 ? 0 : 1)}%`,
-      price: value,
-      size: 0.3
-    });
+    if (!compactLabels || (level.ratio !== 0.236 && level.ratio !== 0.786)) {
+      markers.push({
+        time_key: endCandle.time_key,
+        date: endCandle.date,
+        position: 'atPriceMiddle',
+        shape: 'circle',
+        color: level.color,
+        text: `${(level.ratio * 100).toFixed(level.ratio === 0 || level.ratio === 1 ? 0 : 1)}%`,
+        price: value,
+        size: 0.3
+      });
+    }
   });
 
   markers.push(
@@ -427,15 +565,17 @@ function fibonacciOverlay(candles: Candle[], prefix: string, lookback: number): 
   );
 
   const summaryCandle = window[Math.max(startIndex, Math.floor((window.length - 1) * 0.82))]!;
-  markers.push({
-    time_key: summaryCandle.time_key,
-    date: summaryCandle.date,
-    position: 'belowBar',
-    shape: 'square',
-    color: '#67e8f9',
-    text: upwardSwing ? 'Fib回撤' : 'Fib反弹',
-    size: 0.7
-  });
+  if (!compactLabels) {
+    markers.push({
+      time_key: summaryCandle.time_key,
+      date: summaryCandle.date,
+      position: 'belowBar',
+      shape: 'square',
+      color: '#67e8f9',
+      text: upwardSwing ? 'Fib回撤' : 'Fib反弹',
+      size: 0.7
+    });
+  }
   return { lines, markers };
 }
 
@@ -455,7 +595,8 @@ function priceActionOverlay(
   candles: Candle[],
   prefix: string,
   lookback: number,
-  pivotWidth: number
+  pivotWidth: number,
+  compactLabels = false
 ): ChartOverlayBundle | null {
   const window = candles.slice(-lookback);
   if (window.length < 28) return null;
@@ -465,16 +606,18 @@ function priceActionOverlay(
   const recentRanges = window.slice(-60).map((item) => Math.max(item.high - item.low, 0)).filter((item) => item > 0);
   const medianRange = median(recentRanges) || Math.max(latest.close * 0.002, 1e-9);
   const regime = classifyPriceActionRegime(window, medianRange);
-  events.push({
-    kind: 'regime',
-    index: window.length - 1,
-    label: regime.label,
-    color: regime.color,
-    position: regime.direction === 'down' ? 'aboveBar' : 'belowBar',
-    shape: 'square',
-    priority: 2,
-    size: 0.55
-  });
+  if (!compactLabels) {
+    events.push({
+      kind: 'regime',
+      index: window.length - 1,
+      label: regime.label,
+      color: regime.color,
+      position: regime.direction === 'down' ? 'aboveBar' : 'belowBar',
+      shape: 'square',
+      priority: 2,
+      size: 0.55
+    });
+  }
 
   let measuredMove: {
     index: number;
@@ -523,7 +666,7 @@ function priceActionOverlay(
           size: 0.65
         });
       }
-    } else if (regime.label === '震荡区间' && bodyRatio <= 0.3 && range >= medianRange * 0.7) {
+    } else if (!compactLabels && regime.label === '震荡区间' && bodyRatio <= 0.3 && range >= medianRange * 0.7) {
       events.push({
         kind: 'range-bar',
         index,
@@ -720,7 +863,7 @@ function priceActionOverlay(
     });
   }
 
-  const markers = selectPriceActionEvents(events, window.length).map((event) => {
+  const markers = selectPriceActionEvents(events, window.length, compactLabels ? 6 : 9).map((event) => {
     const candle = window[event.index]!;
     return {
       time_key: candle.time_key,
@@ -891,7 +1034,7 @@ function wedgeEvents(candles: Candle[], pivotWidth: number): PriceActionEvent[] 
   return events;
 }
 
-function selectPriceActionEvents(events: PriceActionEvent[], windowLength: number): PriceActionEvent[] {
+function selectPriceActionEvents(events: PriceActionEvent[], windowLength: number, maxEvents = 9): PriceActionEvent[] {
   const latestByKind = new Map<string, PriceActionEvent>();
   for (const event of events) {
     if (event.index < Math.max(0, windowLength - 44)) continue;
@@ -902,7 +1045,7 @@ function selectPriceActionEvents(events: PriceActionEvent[], windowLength: numbe
   for (const event of candidates) {
     if (selected.some((item) => Math.abs(item.index - event.index) <= 1 && item.priority >= event.priority)) continue;
     selected.push(event);
-    if (selected.length >= 9) break;
+    if (selected.length >= maxEvents) break;
   }
   return selected.sort((a, b) => a.index - b.index);
 }

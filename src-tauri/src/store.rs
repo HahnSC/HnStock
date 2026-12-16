@@ -151,6 +151,16 @@ impl Store {
                 count += 1;
             }
         }
+        tx.execute(
+            "DELETE FROM candles
+             WHERE symbol = ?1 AND ktype = ?2 AND time_key NOT IN (
+               SELECT time_key FROM candles
+               WHERE symbol = ?1 AND ktype = ?2
+               ORDER BY time_key DESC
+               LIMIT ?3
+             )",
+            (symbol, ktype, 1_000_i64),
+        )?;
         tx.commit()?;
         Ok(count)
     }
@@ -328,6 +338,37 @@ mod tests {
             name,
             uuid::Uuid::new_v4()
         ))
+    }
+
+    #[test]
+    fn candle_cache_is_trimmed_to_recent_rows() {
+        let path = temp_db_path("candle-retention");
+        let store = Store::open(&path).expect("open store");
+        let candles = (0..1_050)
+            .map(|index| Candle {
+                time_key: index,
+                date: 20240102,
+                open: 1.0,
+                high: 1.1,
+                low: 0.9,
+                close: 1.0,
+                volume: 10.0,
+                turnover: 10.0,
+                last_close: None,
+                change_rate: None,
+                name: None,
+            })
+            .collect::<Vec<_>>();
+        store
+            .insert_candles("SH.588170", 101, &candles)
+            .expect("insert candles");
+        let retained = store
+            .load_candles("SH.588170", 101, 2_000)
+            .expect("load candles");
+        assert_eq!(retained.len(), 1_000);
+        assert_eq!(retained.first().map(|x| x.time_key), Some(50));
+        assert_eq!(retained.last().map(|x| x.time_key), Some(1_049));
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

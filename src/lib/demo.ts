@@ -1,4 +1,6 @@
-import type { AnalysisPayload, Candle, IntradayPeriod, SectorDimension, SectorFlowDetail, SectorFlowItem, SectorFlowResponse, SectorFlowSeriesResponse, SectorFlowStock } from './types';
+import { isForexActiveAt, tradingDateKey } from './market';
+import { timeframeConfigs } from './timeframes';
+import type { AnalysisPayload, Candle, IntradayPeriod, SectorDimension, SectorFlowDetail, SectorFlowItem, SectorFlowResponse, SectorFlowSeriesResponse, SectorFlowStock, Timeframe } from './types';
 
 export function createDemoAnalysis(): AnalysisPayload {
   const monthlyCandles = makeCandles(36, 30 * 24 * 3600 * 1000, 1.0, 0.009);
@@ -395,11 +397,102 @@ export function createDemoAnalysis(): AnalysisPayload {
   };
 }
 
+export function createDemoFxAnalysis(): AnalysisPayload {
+  const payload = createDemoAnalysis();
+  const minuteCandles = createDemoFxIntradayCandles('5m');
+  const referenceClose = minuteCandles.at(-1)?.close ?? 4000;
+  const monthlyCandles = withoutVolume(rescaleCandles(makeCandles(36, 30 * 24 * 3600 * 1000, 2920, 0.009), referenceClose * 0.985, 2), 2);
+  const dailyCandles = withoutVolume(rescaleCandles(makeCandles(280, 24 * 3600 * 1000, 2860, 0.0022), referenceClose * 0.998, 2), 2);
+  payload.symbol = 'FX.XAUUSD';
+  payload.input_symbol = 'XAUUSD';
+  payload.display_name = '黄金 / 美元（演示数据）';
+  payload.monthly_candles = monthlyCandles;
+  payload.daily_candles = dailyCandles;
+  payload.minute_candles = minuteCandles;
+  payload.monthly.close = monthlyCandles.at(-1)?.close ?? null;
+  payload.intraday.close = minuteCandles.at(-1)?.close ?? null;
+  payload.intraday.vwap = null;
+  payload.intraday.vwap_distance_pct = null;
+  payload.intraday.volume_ratio = null;
+  payload.intraday.evidence = ['演示：外汇贵金属无可靠成交量，分钟分析以价格结构为主', '演示：突破近 20 根 K 线高点'];
+  payload.capital = {
+    ...payload.capital,
+    available: false,
+    state: '不适用',
+    score: 0,
+    latest_total_net_inflow: null,
+    latest_main_net_inflow: null,
+    super_large_net_inflow: null,
+    large_net_inflow: null,
+    medium_net_inflow: null,
+    small_net_inflow: null,
+    main_net_change_15m: null,
+    active_buy_amount: null,
+    active_sell_amount: null,
+    active_net_amount: null,
+    active_buy_ratio: null,
+    evidence: ['演示：外汇贵金属无资金流数据'],
+    risks: [],
+    errors: []
+  };
+  payload.quant.as_of = dailyCandles.at(-1)?.date ?? null;
+  payload.quant.completed_bars = dailyCandles.length;
+  payload.quant.factors = payload.quant.factors.filter((factor) => !['obv_trend', 'directional_volume', 'vol_contraction', 'vol_price_corr'].includes(factor.key));
+  payload.quant.valid_factor_count = payload.quant.factors.filter((factor) => factor.z_score !== null).length;
+  payload.quant.events = payload.quant.events.filter((event) => event.category !== 'volume');
+  payload.quant.strategies = payload.quant.strategies.map((strategy) => strategy.key === 'pullback_volume'
+    ? {
+        ...strategy,
+        label: '价格回踩观察',
+        summary: '演示：成交量不可用，缩量过滤不参与，仅观察趋势中的价格回踩',
+        evidence: ['演示：60日收盘高点回撤 4.2%，成交量不可用']
+      }
+    : strategy);
+  payload.quant.limitations = [
+    '演示数据，仅用于验证外汇贵金属布局',
+    '成交量数据不可用或为 0；量能类因子和成交量过滤已自动排除'
+  ];
+  payload.overall_score = 43.1;
+  payload.summary = [
+    '月线结构贡献 10.5 分',
+    '日线量化贡献 17.3 分',
+    '5分钟基准趋势贡献 17.3 分',
+    '资金数据不适用，权重已分配给价格行为'
+  ];
+  return payload;
+}
+
+export function createDemoFxIntradayCandles(period: IntradayPeriod): Candle[] {
+  if (period === '1m') return makeFxMinuteCandles(370, 1, 3618, 0.00008);
+  if (period === '15m') return makeFxMinuteCandles(160, 15, 3618, 0.0012);
+  return makeFxMinuteCandles(263, 5, 3618, 0.00042);
+}
+
 export function createDemoIntradayCandles(period: IntradayPeriod): Candle[] {
   const basePrice = 1.28;
   if (period === '1m') return makeSessionMinuteCandles(370, 1, basePrice, 0.00022);
   if (period === '15m') return makeSessionMinuteCandles(160, 15, basePrice, 0.0032);
   return makeSessionMinuteCandles(263, 5, basePrice, 0.0012);
+}
+
+export function createDemoTimeframeCandles(period: Timeframe): Candle[] {
+  if (period === '1m' || period === '5m' || period === '15m') return createDemoIntradayCandles(period);
+  const config = timeframeConfigs[period];
+  const count = period === '1D' ? 280 : period === '1M' ? 120 : Math.min(320, Math.max(120, config.visibleBars * 3));
+  const drift = config.calendar ? 0.0018 : Math.min(0.003, Math.max(0.00004, config.durationMs / 60_000 * 0.00016));
+  return makeCandles(count, config.durationMs, 1.28, drift);
+}
+
+export function createDemoFxTimeframeCandles(period: Timeframe): Candle[] {
+  if (period === '1m' || period === '5m' || period === '15m') return createDemoFxIntradayCandles(period);
+  const config = timeframeConfigs[period];
+  if (config.calendar) {
+    const count = period === '1D' ? 280 : period === '1M' ? 120 : Math.min(260, Math.max(90, config.visibleBars * 2));
+    return withoutVolume(rescaleCandles(makeCandles(count, config.durationMs, 2920, 0.0018), 4080, 2), 2);
+  }
+  const count = Math.min(360, Math.max(120, config.visibleBars * 3));
+  const drift = Math.min(0.0016, Math.max(0.000015, config.durationMs / 60_000 * 0.00008));
+  return makeFxStepCandles(count, config.durationMs, 3618, drift);
 }
 
 export function createDemoSectorFlows(dimension: SectorDimension): SectorFlowResponse {
@@ -596,9 +689,9 @@ function makeSessionMinuteCandles(count: number, stepMinutes: number, startPrice
     for (let slot = 0; slot < bars; slot += 1) {
       const time = new Date(day);
       if (slot < morningBars) {
-        time.setHours(9, 30 + slot * stepMinutes, 0, 0);
+        time.setHours(9, 30 + (slot + 1) * stepMinutes, 0, 0);
       } else {
-        time.setHours(13, (slot - morningBars) * stepMinutes, 0, 0);
+        time.setHours(13, (slot - morningBars + 1) * stepMinutes, 0, 0);
       }
       times.push(time.getTime());
     }
@@ -634,6 +727,78 @@ function makeSessionMinuteCandles(count: number, stepMinutes: number, startPrice
     });
   });
   return result;
+}
+
+function rescaleCandles(candles: Candle[], targetClose: number, digits: number): Candle[] {
+  const latestClose = candles.at(-1)?.close;
+  if (!latestClose || !(latestClose > 0) || !(targetClose > 0)) return candles;
+  const ratio = targetClose / latestClose;
+  return candles.map((candle) => ({
+    ...candle,
+    open: roundDigits(candle.open * ratio, digits),
+    high: roundDigits(candle.high * ratio, digits),
+    low: roundDigits(candle.low * ratio, digits),
+    close: roundDigits(candle.close * ratio, digits),
+    last_close: candle.last_close === null ? null : roundDigits(candle.last_close * ratio, digits)
+  }));
+}
+
+function withoutVolume(candles: Candle[], digits: number): Candle[] {
+  return candles.map((candle) => ({
+    ...candle,
+    open: roundDigits(candle.open, digits),
+    high: roundDigits(candle.high, digits),
+    low: roundDigits(candle.low, digits),
+    close: roundDigits(candle.close, digits),
+    volume: 0,
+    turnover: 0,
+    last_close: candle.last_close === null ? null : roundDigits(candle.last_close, digits)
+  }));
+}
+
+function makeFxMinuteCandles(count: number, stepMinutes: number, startPrice: number, drift: number): Candle[] {
+  return makeFxStepCandles(count, stepMinutes * 60_000, startPrice, drift);
+}
+
+function makeFxStepCandles(count: number, stepMs: number, startPrice: number, drift: number): Candle[] {
+  const times: number[] = [];
+  let cursor = Math.ceil(Date.now() / stepMs) * stepMs;
+  let guard = 0;
+  while (times.length < count && guard < 30_000) {
+    if (isForexActiveAt('FX.XAUUSD', cursor - 1)) times.push(cursor);
+    cursor -= stepMs;
+    guard += 1;
+  }
+  times.reverse();
+
+  const result: Candle[] = [];
+  let close = startPrice;
+  times.forEach((time, index) => {
+    const wave = Math.sin(index * 0.53) * 0.0032 + Math.cos(index * 0.17) * 0.0024;
+    const open = close;
+    close = Math.max(100, close * (1 + drift + wave));
+    const high = Math.max(open, close) * 1.0009;
+    const low = Math.min(open, close) * 0.9991;
+    result.push({
+      time_key: time,
+      date: tradingDateKey('FX.XAUUSD', time),
+      open: roundDigits(open, 2),
+      high: roundDigits(high, 2),
+      low: roundDigits(low, 2),
+      close: roundDigits(close, 2),
+      volume: 0,
+      turnover: 0,
+      last_close: roundDigits(open, 2),
+      change_rate: (close / open - 1) * 100,
+      name: null
+    });
+  });
+  return result;
+}
+
+function roundDigits(value: number, digits: number): number {
+  const scale = 10 ** digits;
+  return Math.round(value * scale) / scale;
 }
 
 function round(value: number): number {

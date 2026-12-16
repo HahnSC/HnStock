@@ -50,9 +50,19 @@ export function loadSymbolAnalysis(inputSymbol: string): Promise<AnalysisPayload
   return invoke<AnalysisPayload>('load_symbol_analysis', { inputSymbol });
 }
 
-export function loadIntradayCandles(inputSymbol: string, ktype: number, num = 370): Promise<Candle[]> {
+export function loadKlineCandles(inputSymbol: string, ktype: number, num = 370): Promise<Candle[]> {
   requireTauri();
-  return invoke<Candle[]>('load_intraday_candles', { inputSymbol, ktype, num });
+  return invoke<Candle[]>('load_kline_candles', { inputSymbol, ktype, num });
+}
+
+export function loadCachedKlineCandles(inputSymbol: string, ktype: number, num = 370): Promise<Candle[]> {
+  requireTauri();
+  return invoke<Candle[]>('load_cached_kline_candles', { inputSymbol, ktype, num });
+}
+
+export function analyzeTimeframeCandles(candles: Candle[], timeframe: import('./types').Timeframe): Promise<import('./types').IntradayAnalysis> {
+  requireTauri();
+  return invoke<import('./types').IntradayAnalysis>('analyze_timeframe_candles', { candles, timeframe });
 }
 
 export function loadOrderBook(inputSymbol: string): Promise<OrderBookSnapshot> {

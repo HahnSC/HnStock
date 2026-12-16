@@ -23,7 +23,7 @@ pub fn analyze_monthly(candles: &[Candle]) -> MonthlyAnalysis {
             annualized_volatility_pct: 0.0,
             max_drawdown_pct: 0.0,
             position_in_range_pct: 0.0,
-            close: candles.last().map(|x| round2(x.close)),
+            close: candles.last().map(|x| round_price(x.close)),
             ma3: None,
             ma6: None,
             ma12: None,
@@ -187,18 +187,22 @@ pub fn analyze_monthly(candles: &[Candle]) -> MonthlyAnalysis {
         annualized_volatility_pct: round2(annualized_volatility_pct),
         max_drawdown_pct: round2(max_drawdown_pct),
         position_in_range_pct: round2(position_in_range_pct),
-        close: Some(round2(close)),
-        ma3: ma3.map(round2),
-        ma6: ma6.map(round2),
-        ma12: ma12.map(round2),
-        support: support.is_finite().then(|| round2(support)),
-        resistance: resistance.is_finite().then(|| round2(resistance)),
+        close: Some(round_price(close)),
+        ma3: ma3.map(round_price),
+        ma6: ma6.map(round_price),
+        ma12: ma12.map(round_price),
+        support: support.is_finite().then(|| round_price(support)),
+        resistance: resistance.is_finite().then(|| round_price(resistance)),
         evidence,
         risks,
     }
 }
 
 pub fn analyze_intraday(candles: &[Candle]) -> IntradayAnalysis {
+    analyze_period_candles(candles, true)
+}
+
+pub fn analyze_period_candles(candles: &[Candle], use_session_vwap: bool) -> IntradayAnalysis {
     let bars = candles.len();
     let mut evidence = Vec::new();
     let mut risks = Vec::new();
@@ -207,7 +211,7 @@ pub fn analyze_intraday(candles: &[Candle]) -> IntradayAnalysis {
             state: "数据不足".to_string(),
             score: 0.0,
             confidence: "低".to_string(),
-            close: candles.last().map(|x| round2(x.close)),
+            close: candles.last().map(|x| round_price(x.close)),
             vwap: None,
             vwap_distance_pct: None,
             ma_fast: None,
@@ -218,8 +222,8 @@ pub fn analyze_intraday(candles: &[Candle]) -> IntradayAnalysis {
             breakout: false,
             breakdown: false,
             structure: "未知".to_string(),
-            evidence: vec!["分钟 K 样本不足".to_string()],
-            risks: vec!["实时或分钟历史行情权限可能不足".to_string()],
+            evidence: vec!["K 线样本不足".to_string()],
+            risks: vec!["实时或历史行情权限可能不足".to_string()],
         };
     }
 
@@ -234,7 +238,11 @@ pub fn analyze_intraday(candles: &[Candle]) -> IntradayAnalysis {
     } else {
         candles.to_vec()
     };
-    let vwap = volume_weighted_average_price(&session_candles);
+    let vwap = if use_session_vwap {
+        volume_weighted_average_price(&session_candles)
+    } else {
+        None
+    };
     let vwap_distance_pct = vwap.and_then(|v| (v != 0.0).then(|| (close / v - 1.0) * 100.0));
     let ma_fast = moving_average(candles, 9);
     let ma_slow = moving_average(candles, 21);
@@ -255,6 +263,7 @@ pub fn analyze_intraday(candles: &[Candle]) -> IntradayAnalysis {
     let breakout = close > prior_high;
     let breakdown = close < prior_low;
     let structure = minute_structure(candles);
+    let volume_available = session_candles.iter().any(|candle| candle.volume > 0.0);
 
     let mut score: f64 = 0.0;
     if let (Some(fast), Some(slow)) = (ma_fast, ma_slow) {
@@ -280,10 +289,13 @@ pub fn analyze_intraday(candles: &[Candle]) -> IntradayAnalysis {
     }
     if structure == "上升结构" {
         score += 20.0;
-        evidence.push("分钟级高点和低点同步抬升".to_string());
+        evidence.push("高点和低点同步抬升".to_string());
     } else if structure == "下降结构" {
         score -= 20.0;
-        evidence.push("分钟级高点和低点同步下移".to_string());
+        evidence.push("高点和低点同步下移".to_string());
+    }
+    if !volume_available {
+        evidence.push("成交量数据不可用或为 0，评分仅使用价格结构".to_string());
     }
     if breakout {
         score += 14.0;
@@ -316,7 +328,7 @@ pub fn analyze_intraday(candles: &[Candle]) -> IntradayAnalysis {
     }
     if let Some(atr) = atr_pct {
         if atr > 2.0 {
-            risks.push(format!("ATR 波动约 {:.2}%，分钟级波动较高", atr));
+            risks.push(format!("ATR 波动约 {:.2}%，当前周期波动较高", atr));
         }
     }
 
@@ -344,11 +356,11 @@ pub fn analyze_intraday(candles: &[Candle]) -> IntradayAnalysis {
         state,
         score: round2(score),
         confidence,
-        close: Some(round2(close)),
-        vwap: vwap.map(round2),
+        close: Some(round_price(close)),
+        vwap: vwap.map(round_price),
         vwap_distance_pct: vwap_distance_pct.map(round2),
-        ma_fast: ma_fast.map(round2),
-        ma_slow: ma_slow.map(round2),
+        ma_fast: ma_fast.map(round_price),
+        ma_slow: ma_slow.map(round_price),
         volume_ratio: volume_ratio.map(round2),
         rsi14: rsi14.map(round2),
         atr_pct: atr_pct.map(round2),
@@ -546,9 +558,18 @@ pub fn combine_overall(
     quant_score: f64,
     intraday_score: f64,
     capital_score: f64,
+    include_capital: bool,
 ) -> (String, f64, Vec<String>) {
+    let (monthly_weight, quant_weight, intraday_weight, capital_weight) = if include_capital {
+        (0.2, 0.3, 0.3, 0.2)
+    } else {
+        (0.25, 0.375, 0.375, 0.0)
+    };
     let score = round2(
-        monthly_score * 0.2 + quant_score * 0.3 + intraday_score * 0.3 + capital_score * 0.2,
+        monthly_score * monthly_weight
+            + quant_score * quant_weight
+            + intraday_score * intraday_weight
+            + capital_score * capital_weight,
     );
     let state = if score >= 30.0 {
         "多周期共振偏多"
@@ -562,12 +583,22 @@ pub fn combine_overall(
         "震荡 / 分歧"
     }
     .to_string();
-    let summary = vec![
-        format!("月线结构贡献 {:.1} 分", monthly_score * 0.2),
-        format!("日线量化贡献 {:.1} 分", quant_score * 0.3),
-        format!("分钟趋势贡献 {:.1} 分", intraday_score * 0.3),
-        format!("资金确认贡献 {:.1} 分", capital_score * 0.2),
+    let mut summary = vec![
+        format!("月线结构贡献 {:.1} 分", monthly_score * monthly_weight),
+        format!("日线量化贡献 {:.1} 分", quant_score * quant_weight),
+        format!(
+            "5分钟基准趋势贡献 {:.1} 分",
+            intraday_score * intraday_weight
+        ),
     ];
+    if include_capital {
+        summary.push(format!(
+            "资金确认贡献 {:.1} 分",
+            capital_score * capital_weight
+        ));
+    } else {
+        summary.push("资金数据不适用，权重已分配给价格行为".to_string());
+    }
     (state, score, summary)
 }
 
@@ -753,6 +784,10 @@ fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
 
+fn round_price(value: f64) -> f64 {
+    (value * 1_000_000_000.0).round() / 1_000_000_000.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -792,6 +827,40 @@ mod tests {
         let result = analyze_intraday(&candles);
         assert!(result.vwap.is_some());
         assert!(result.score >= 0.0);
+    }
+
+    #[test]
+    fn intraday_analysis_notes_when_volume_is_unavailable() {
+        let candles = (1..=60)
+            .map(|i| {
+                let mut item = candle(3600.0 + i as f64 * 0.4, i);
+                item.volume = 0.0;
+                item
+            })
+            .collect::<Vec<_>>();
+        let result = analyze_intraday(&candles);
+        assert!(result.vwap.is_none());
+        assert!(result.volume_ratio.is_none());
+        assert!(result
+            .evidence
+            .iter()
+            .any(|item| item.contains("成交量数据不可用")));
+    }
+
+    #[test]
+    fn period_analysis_can_exclude_intraday_vwap() {
+        let candles = (1..=60)
+            .map(|i| {
+                let mut item = candle(1.0 + i as f64 * 0.001, i);
+                item.date = 20260101 + i;
+                item
+            })
+            .collect::<Vec<_>>();
+        let result = analyze_period_candles(&candles, false);
+        assert!(result.vwap.is_none());
+        assert!(result.vwap_distance_pct.is_none());
+        assert!(result.ma_fast.is_some());
+        assert!(result.rsi14.is_some());
     }
 
     #[test]

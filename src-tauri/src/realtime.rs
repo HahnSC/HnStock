@@ -12,6 +12,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, Web
 use crate::analysis::analyze_intraday;
 use crate::auth::now_ms;
 use crate::futu::{FutuClient, QUOTE_WS_URL};
+use crate::market::{kline_push_adjust, supports_order_book, supports_ticker};
 use crate::models::{
     json_f64, json_i64, json_string, Candle, IntradayAnalysis, OrderflowSnapshot, RealtimeEvent,
 };
@@ -155,25 +156,21 @@ async fn run_connection(
 
     send_json(
         &mut ws,
-        &json!({
-            "id": "sub-001",
-            "action": "subscribe",
-            "quote": [symbol],
-            "ticker": [symbol],
-            "order_book": [symbol],
-            "kline": [
-                {"symbol": symbol, "period": "1m", "adjust": "forward_exclude_dividend"},
-                {"symbol": symbol, "period": "5m", "adjust": "forward_exclude_dividend"},
-                {"symbol": symbol, "period": "15m", "adjust": "forward_exclude_dividend"}
-            ]
-        }),
+        &subscription_message("subscribe", "sub-001", symbol),
     )
     .await?;
+    let mut subscribed_types = vec!["QUOTE", "1m–4h/D/W/M/Q/Y KLINE"];
+    if supports_ticker(symbol) {
+        subscribed_types.push("TICKER");
+    }
+    if supports_order_book(symbol) {
+        subscribed_types.push("ORDER_BOOK");
+    }
     emit_event(
         app,
         "status",
         symbol,
-        "已发送 QUOTE / TICKER / ORDER_BOOK / 1m/5m/15m KLINE 订阅",
+        &format!("已发送 {} 订阅", subscribed_types.join(" / ")),
         None,
         None,
     );
@@ -201,22 +198,7 @@ async fn run_connection(
             biased;
             changed = stop_rx.changed() => {
                 if changed.is_ok() {
-                    let _ = send_json(
-                        &mut ws,
-                        &json!({
-                            "id": "unsub-001",
-                            "action": "unsubscribe",
-                            "quote": [symbol],
-                            "ticker": [symbol],
-                            "order_book": [symbol],
-                            "kline": [
-                                {"symbol": symbol, "period": "1m", "adjust": "forward_exclude_dividend"},
-                                {"symbol": symbol, "period": "5m", "adjust": "forward_exclude_dividend"},
-                                {"symbol": symbol, "period": "15m", "adjust": "forward_exclude_dividend"}
-                            ]
-                        }),
-                    )
-                    .await;
+                    let _ = send_json(&mut ws, &subscription_message("unsubscribe", "unsub-001", symbol)).await;
                     return Ok("用户停止".to_string());
                 }
                 return Ok("停止信号关闭".to_string());
@@ -337,8 +319,10 @@ fn handle_push_value(
                     .unwrap_or("5m");
                 let ktype = ktype_for_period(period);
                 if !candles.is_empty() {
-                    let _ = store.insert_candles(symbol, ktype, &candles);
-                    if ktype == 6 {
+                    if let Some(ktype) = ktype {
+                        let _ = store.insert_candles(symbol, ktype, &candles);
+                    }
+                    if ktype == Some(6) {
                         merge_live_candles(&mut state.live_candles, candles, 370);
                         if state.live_candles.len() >= 20
                             && state.last_intraday_emit.elapsed() >= Duration::from_secs(5)
@@ -393,6 +377,34 @@ fn handle_push_value(
             }
         }
     }
+}
+
+const REALTIME_KLINE_PERIODS: &[&str] = &[
+    "1m", "3m", "5m", "10m", "15m", "30m", "60m", "120m", "180m", "240m", "1D", "1W", "1M", "1Q",
+    "1Y",
+];
+
+fn subscription_message(action: &str, id: &str, symbol: &str) -> Value {
+    let adjust = kline_push_adjust(symbol);
+    let kline = REALTIME_KLINE_PERIODS
+        .iter()
+        .map(|period| json!({"symbol": symbol, "period": period, "adjust": adjust}))
+        .collect::<Vec<_>>();
+    let mut value = json!({
+        "id": id,
+        "action": action,
+        "quote": [symbol],
+        "kline": kline
+    });
+    if let Some(object) = value.as_object_mut() {
+        if supports_ticker(symbol) {
+            object.insert("ticker".to_string(), json!([symbol]));
+        }
+        if supports_order_book(symbol) {
+            object.insert("order_book".to_string(), json!([symbol]));
+        }
+    }
+    value
 }
 
 async fn send_json(ws: &mut WsStream, value: &Value) -> Result<()> {
@@ -488,11 +500,24 @@ impl LiveOrderflow {
     }
 }
 
-fn ktype_for_period(period: &str) -> i32 {
+fn ktype_for_period(period: &str) -> Option<i32> {
     match period {
-        "1m" => 1,
-        "15m" => 7,
-        _ => 6,
+        "1m" => Some(1),
+        "3m" => Some(10),
+        "5m" => Some(6),
+        "10m" => Some(26),
+        "15m" => Some(7),
+        "30m" => Some(8),
+        "60m" => Some(9),
+        "120m" => Some(14),
+        "180m" => Some(29),
+        "240m" => Some(15),
+        "1D" => Some(2),
+        "1W" => Some(3),
+        "1M" => Some(4),
+        "1Q" => Some(11),
+        "1Y" => Some(5),
+        _ => None,
     }
 }
 
@@ -546,25 +571,11 @@ fn emit_event(
 }
 
 fn assign_market_dates(candles: &mut [Candle], symbol: &str) {
-    let market = symbol.split('.').next().unwrap_or("");
-    let offset_hours = match market {
-        "SH" | "SZ" | "BJ" | "HK" | "SG" => 8,
-        "JP" | "KR" => 9,
-        _ => 0,
-    };
-    let Some(offset) = chrono::FixedOffset::east_opt(offset_hours * 3600) else {
-        return;
-    };
     for candle in candles {
         if candle.time_key <= 0 {
             continue;
         }
-        if let Some(utc) = chrono::DateTime::from_timestamp_millis(candle.time_key) {
-            let local = utc.with_timezone(&offset);
-            if let Ok(date) = local.format("%Y%m%d").to_string().parse::<i64>() {
-                candle.date = date;
-            }
-        }
+        candle.date = crate::market::trading_date_key(symbol, candle.time_key);
     }
 }
 
@@ -618,5 +629,146 @@ mod tests {
         let mut candles = vec![candle(time_key, 1.0)];
         assign_market_dates(&mut candles, "SH.588170");
         assert_eq!(candles[0].date, 20240103);
+    }
+
+    #[test]
+    fn forex_pushed_candles_use_eastern_trading_date() {
+        use chrono::TimeZone;
+        let time_key = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 15, 23, 5, 0)
+            .single()
+            .expect("time")
+            .timestamp_millis();
+        let mut candles = vec![candle(time_key, 1.0)];
+        assign_market_dates(&mut candles, "FX.XAUUSD");
+        assert_eq!(candles[0].date, 20261216);
+    }
+
+    #[tokio::test]
+    #[ignore = "live Futu websocket test; requires a locally authorized OAuth token"]
+    async fn live_multi_period_subscription_receives_pushed_klines() {
+        use futures_util::StreamExt;
+        use std::sync::Arc;
+
+        let http = reqwest::Client::new();
+        let auth = Arc::new(
+            crate::auth::AuthManager::new(http.clone(), &std::env::temp_dir())
+                .expect("auth manager"),
+        );
+        let client = crate::futu::FutuClient::new(http, auth);
+        let token = client.access_token().await.expect("access token");
+        let (mut ws, _) = connect_async(crate::futu::QUOTE_WS_URL)
+            .await
+            .expect("connect quote websocket");
+        send_json(
+            &mut ws,
+            &json!({
+                "id": "auth-live-periods",
+                "action": "auth",
+                "data": {
+                    "auth_type": "oauth2",
+                    "authorization": format!("Bearer {}", token)
+                }
+            }),
+        )
+        .await
+        .expect("send auth");
+        wait_for_auth(&mut ws).await.expect("websocket auth");
+        send_json(
+            &mut ws,
+            &subscription_message("subscribe", "sub-live-periods", "FX.XAUUSD"),
+        )
+        .await
+        .expect("send subscribe");
+
+        let mut subscription_confirmed = false;
+        let mut periods = std::collections::HashSet::new();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < deadline
+            && (!subscription_confirmed || periods.len() < REALTIME_KLINE_PERIODS.len())
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let Ok(Some(next)) = timeout(remaining.min(Duration::from_secs(3)), ws.next()).await
+            else {
+                continue;
+            };
+            let message = next.expect("websocket read");
+            let Message::Text(text) = message else {
+                continue;
+            };
+            let value: Value = serde_json::from_str(text.as_ref()).expect("push json");
+            if value.get("type").and_then(|x| x.as_str()) == Some("KLINE") {
+                if let Some(period) = value.pointer("/data/period").and_then(|x| x.as_str()) {
+                    periods.insert(period.to_string());
+                }
+                continue;
+            }
+            if let Some(ret_code) = value.get("ret_code").and_then(|x| x.as_i64()) {
+                assert_eq!(ret_code, 0, "subscription control response failed: {value}");
+                if value.pointer("/data/id").and_then(|x| x.as_str()) == Some("sub-live-periods")
+                    || value.get("id").and_then(|x| x.as_str()) == Some("sub-live-periods")
+                {
+                    subscription_confirmed = true;
+                    eprintln!("subscription control response: {value}");
+                }
+            }
+        }
+        let _ = send_json(
+            &mut ws,
+            &subscription_message("unsubscribe", "unsub-live-periods", "FX.XAUUSD"),
+        )
+        .await;
+        let _ = ws.close(None).await;
+        assert!(
+            subscription_confirmed,
+            "all-period subscription should be confirmed"
+        );
+        let mut sorted = periods.iter().map(String::as_str).collect::<Vec<_>>();
+        sorted.sort_unstable();
+        eprintln!("live pushed periods ({}): {:?}", periods.len(), sorted);
+        assert!(
+            periods.len() >= 8,
+            "expected pushes for at least 8 distinct periods, got {}: {:?}",
+            periods.len(),
+            sorted
+        );
+        for period in ["1m", "5m", "30m", "1D"] {
+            assert!(
+                periods.contains(period),
+                "missing pushed period {period}; got {sorted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn forex_subscription_uses_unadjusted_kline_and_skips_orderflow() {
+        let message = subscription_message("subscribe", "sub-test", "FX.XAUUSD");
+        assert!(message.get("order_book").is_none());
+        assert!(message.get("ticker").is_none());
+        assert_eq!(
+            message.pointer("/kline/0/adjust").and_then(|x| x.as_str()),
+            Some("none")
+        );
+        assert_eq!(
+            message
+                .get("kline")
+                .and_then(|x| x.as_array())
+                .map(|x| x.len()),
+            Some(REALTIME_KLINE_PERIODS.len())
+        );
+        assert!(message
+            .get("kline")
+            .and_then(|x| x.as_array())
+            .is_some_and(|items| items
+                .iter()
+                .any(|item| { item.get("period").and_then(|x| x.as_str()) == Some("240m") })));
+
+        let stock = subscription_message("subscribe", "sub-test", "SH.588170");
+        assert!(stock.get("order_book").is_some());
+        assert!(stock.get("ticker").is_some());
+        assert_eq!(
+            stock.pointer("/kline/0/adjust").and_then(|x| x.as_str()),
+            Some("forward_exclude_dividend")
+        );
     }
 }
