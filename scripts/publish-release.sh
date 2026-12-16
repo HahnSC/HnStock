@@ -34,14 +34,20 @@ printf '准备发布 %s 的 %s 产物：\n' "$tag" "$platform_label"
 printf '  %s\n' "${artifacts[@]}"
 
 resolve_tag_commit() {
-  local object_sha object_type
-  object_sha="$(gh api "repos/$repo/git/ref/tags/$tag" --jq '.object.sha' 2>/dev/null || true)"
-  object_type="$(gh api "repos/$repo/git/ref/tags/$tag" --jq '.object.type' 2>/dev/null || true)"
-  if [[ -z "$object_sha" ]]; then
+  local ref_json object_sha object_type tag_json
+  if ! ref_json="$(gh api "repos/$repo/git/ref/tags/$tag" 2>/dev/null)"; then
+    return 1
+  fi
+  object_sha="$(jq -r '.object.sha // empty' <<<"$ref_json")"
+  object_type="$(jq -r '.object.type // empty' <<<"$ref_json")"
+  if [[ -z "$object_sha" || -z "$object_type" ]]; then
     return 1
   fi
   if [[ "$object_type" == "tag" ]]; then
-    gh api "repos/$repo/git/tags/$object_sha" --jq '.object.sha'
+    if ! tag_json="$(gh api "repos/$repo/git/tags/$object_sha" 2>/dev/null)"; then
+      return 1
+    fi
+    jq -r '.object.sha // empty' <<<"$tag_json"
   else
     printf '%s\n' "$object_sha"
   fi
