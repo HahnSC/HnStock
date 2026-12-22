@@ -199,10 +199,25 @@ pub fn analyze_monthly(candles: &[Candle]) -> MonthlyAnalysis {
 }
 
 pub fn analyze_intraday(candles: &[Candle]) -> IntradayAnalysis {
-    analyze_period_candles(candles, true)
+    analyze_period_candles_with_daily(candles, true, &[])
+}
+
+pub fn analyze_intraday_with_daily(
+    candles: &[Candle],
+    daily_candles: &[Candle],
+) -> IntradayAnalysis {
+    analyze_period_candles_with_daily(candles, true, daily_candles)
 }
 
 pub fn analyze_period_candles(candles: &[Candle], use_session_vwap: bool) -> IntradayAnalysis {
+    analyze_period_candles_with_daily(candles, use_session_vwap, &[])
+}
+
+pub fn analyze_period_candles_with_daily(
+    candles: &[Candle],
+    use_session_vwap: bool,
+    daily_candles: &[Candle],
+) -> IntradayAnalysis {
     let bars = candles.len();
     let mut evidence = Vec::new();
     let mut risks = Vec::new();
@@ -244,11 +259,17 @@ pub fn analyze_period_candles(candles: &[Candle], use_session_vwap: bool) -> Int
         None
     };
     let vwap_distance_pct = vwap.and_then(|v| (v != 0.0).then(|| (close / v - 1.0) * 100.0));
-    let ma_fast = moving_average(candles, 9);
-    let ma_slow = moving_average(candles, 21);
+    let ma_fast = exponential_moving_average(candles, 20);
+    let slow_period = if bars >= 50 { 50 } else { 21 };
+    let ma_slow = exponential_moving_average(candles, slow_period);
     let volume_ratio = recent_volume_ratio(candles, 5, 20);
     let rsi14 = rsi(candles, 14);
-    let atr_pct = atr_percent(candles, 14);
+    let atr_abs = wilder_atr(candles, 14);
+    let atr_pct = atr_abs.and_then(|atr| (close > 0.0).then(|| atr / close * 100.0));
+    let atr_unit = atr_abs
+        .unwrap_or_else(|| (close * 0.002).max(1e-6))
+        .max(1e-6);
+
     let prior = &candles[..bars - 1];
     let lookback = prior.len().min(20);
     let prior_window = &prior[prior.len() - lookback..];
@@ -260,77 +281,141 @@ pub fn analyze_period_candles(candles: &[Candle], use_session_vwap: bool) -> Int
         .iter()
         .map(|x| x.low)
         .fold(f64::INFINITY, f64::min);
-    let breakout = close > prior_high;
-    let breakdown = close < prior_low;
-    let structure = minute_structure(candles);
+
+    let prior_daily = if latest_date > 0 {
+        daily_candles
+            .iter()
+            .rev()
+            .find(|d| d.date > 0 && d.date < latest_date)
+    } else if daily_candles.len() >= 2 {
+        daily_candles.get(daily_candles.len() - 2)
+    } else {
+        None
+    };
+    let break_tol = atr_unit * 0.08;
+    let breakout = prior_daily
+        .map(|d| close > d.high + break_tol)
+        .unwrap_or(close > prior_high + break_tol);
+    let breakdown = prior_daily
+        .map(|d| close < d.low - break_tol)
+        .unwrap_or(close < prior_low - break_tol);
+
+    let (structure, structure_score) = swing_structure(candles, atr_unit);
     let volume_available = session_candles.iter().any(|candle| candle.volume > 0.0);
 
-    let mut score: f64 = 0.0;
+    let mut score: f64 = structure_score;
+    evidence.push(format!("波段结构：{}", structure));
+
     if let (Some(fast), Some(slow)) = (ma_fast, ma_slow) {
-        if fast > slow {
-            score += 18.0;
-            evidence.push("9 周期均线高于 21 周期均线".to_string());
-        } else {
-            score -= 18.0;
-            evidence.push("9 周期均线低于 21 周期均线".to_string());
+        let ema_dist_atr = (close - fast) / atr_unit;
+        if fast > slow && ema_dist_atr > -0.25 {
+            score += 14.0;
+            evidence.push(format!("EMA20 高于 EMA{}，短中期均线偏多", slow_period));
+        } else if fast < slow && ema_dist_atr < 0.25 {
+            score -= 14.0;
+            evidence.push(format!("EMA20 低于 EMA{}，短中期均线偏空", slow_period));
+        }
+        if ema_dist_atr.abs() > 2.3 {
+            risks.push(format!(
+                "价格偏离 EMA20 达 {:.1} ATR，短线存在均值回归/回调风险",
+                ema_dist_atr.abs()
+            ));
         }
     }
-    if let Some(distance) = vwap_distance_pct {
-        if distance > 0.15 {
-            score += 15.0;
-            evidence.push(format!("价格位于 VWAP 上方 {:.2}%", distance));
-        } else if distance < -0.15 {
-            score -= 15.0;
-            evidence.push(format!("价格位于 VWAP 下方 {:.2}%", distance.abs()));
+    if let (Some(vwap_val), Some(distance)) = (vwap, vwap_distance_pct) {
+        let vwap_atr = (close - vwap_val) / atr_unit;
+        if vwap_atr > 0.35 {
+            score += 12.0;
+            evidence.push(format!("价格位于日内 VWAP 上方 {:.2}%", distance));
+        } else if vwap_atr < -0.35 {
+            score -= 12.0;
+            evidence.push(format!("价格位于日内 VWAP 下方 {:.2}%", distance.abs()));
         }
-        if distance.abs() > 1.5 {
-            risks.push("价格偏离 VWAP 较大，短线均值回归风险上升".to_string());
+        if vwap_atr.abs() > 2.2 {
+            risks.push("价格偏离日内 VWAP 超过 2.2 ATR，追单性价比下降".to_string());
         }
-    }
-    if structure == "上升结构" {
-        score += 20.0;
-        evidence.push("高点和低点同步抬升".to_string());
-    } else if structure == "下降结构" {
-        score -= 20.0;
-        evidence.push("高点和低点同步下移".to_string());
     }
     if !volume_available {
         evidence.push("成交量数据不可用或为 0，评分仅使用价格结构".to_string());
     }
     if breakout {
         score += 14.0;
-        evidence.push("当前收盘价突破近 20 根 K 线高点".to_string());
+        if prior_daily.is_some() {
+            evidence.push("当前收盘价已站上昨日最高价（PDH）".to_string());
+        } else {
+            evidence.push("当前收盘价有效突破近期结构高点".to_string());
+        }
     }
     if breakdown {
         score -= 14.0;
-        risks.push("当前收盘价跌破近 20 根 K 线低点".to_string());
+        if prior_daily.is_some() {
+            risks.push("当前收盘价跌破昨日最低价（PDL）".to_string());
+        } else {
+            risks.push("当前收盘价有效跌破近期结构低点".to_string());
+        }
     }
     if let Some(ratio) = volume_ratio {
-        if ratio >= 1.8 && score > 0.0 {
-            score += 12.0;
+        if ratio >= 1.75 && score > 0.0 {
+            score += 10.0;
             evidence.push(format!(
                 "最近量能约为前段均量 {:.2} 倍，放量配合上攻",
                 ratio
             ));
-        } else if ratio >= 1.8 && score < 0.0 {
+        } else if ratio >= 1.75 && score < 0.0 {
             score -= 8.0;
             risks.push(format!("下跌过程量能放大至 {:.2} 倍", ratio));
-        } else if ratio < 0.65 {
-            risks.push("量能明显收缩，突破或趋势延续的确认度不足".to_string());
+        } else if ratio < 0.65 && (breakout || breakdown) {
+            risks.push("突破阶段量能明显收缩，确认度不足".to_string());
         }
     }
     if let Some(rsi_value) = rsi14 {
         if rsi_value > 76.0 {
             risks.push(format!("RSI14 {:.1}，短线存在过热衰竭风险", rsi_value));
-        } else if rsi_value < 28.0 {
+        } else if rsi_value < 26.0 {
             evidence.push(format!("RSI14 {:.1}，短线已进入超卖区域", rsi_value));
         }
     }
-    if let Some(atr) = atr_pct {
-        if atr > 2.0 {
-            risks.push(format!("ATR 波动约 {:.2}%，当前周期波动较高", atr));
+    if let (Some(recent_atr), Some(base_atr)) =
+        (wilder_atr(&candles[bars.saturating_sub(8)..], 5), atr_abs)
+    {
+        if base_atr > 0.0 && recent_atr > base_atr * 1.65 {
+            if let Some(pct) = atr_pct {
+                risks.push(format!(
+                    "近期波动扩张（ATR 约 {:.2}%），止损需按波动率放宽",
+                    pct
+                ));
+            }
         }
     }
+
+    // Daily multi-timeframe alignment gate when daily candles are supplied
+    let mut daily_conflict = false;
+    if daily_candles.len() >= 25 {
+        if let Some(daily_ema20) = exponential_moving_average(daily_candles, 20) {
+            let daily_atr = wilder_atr(daily_candles, 14)
+                .unwrap_or(close * 0.01)
+                .max(1e-6);
+            let (_, daily_struct_score) = swing_structure(daily_candles, daily_atr);
+            let daily_bias = daily_struct_score + if close > daily_ema20 { 12.0 } else { -12.0 };
+            if daily_bias >= 18.0 && score <= -15.0 {
+                daily_conflict = true;
+                score = score * 0.55 + daily_bias * 0.25;
+                risks.insert(0, "日线仍处多头波段，分钟级回落属高周期内回调".to_string());
+            } else if daily_bias <= -18.0 && score >= 15.0 {
+                daily_conflict = true;
+                score = score * 0.55 + daily_bias * 0.25;
+                risks.insert(0, "日线处于空头压制，分钟级走强属逆大周期反弹".to_string());
+            } else if daily_bias.signum() == score.signum()
+                && daily_bias.abs() >= 18.0
+                && score.abs() >= 15.0
+            {
+                score = (score * 1.12).clamp(-90.0, 90.0);
+                evidence.insert(0, "分钟结构与日线大周期方向一致".to_string());
+            }
+        }
+    }
+
+    score = score.clamp(-90.0, 90.0);
 
     let state = if score >= 30.0 {
         "偏多趋势".to_string()
@@ -343,7 +428,9 @@ pub fn analyze_period_candles(candles: &[Candle], use_session_vwap: bool) -> Int
     } else {
         "震荡偏弱".to_string()
     };
-    let confidence = if bars >= 80 && score.abs() >= 35.0 {
+    let confidence = if daily_conflict {
+        "低"
+    } else if bars >= 70 && score.abs() >= 32.0 {
         "高"
     } else if bars >= 35 {
         "中"
@@ -712,72 +799,218 @@ fn recent_volume_ratio(candles: &[Candle], recent: usize, baseline: usize) -> Op
     (baseline_avg > 0.0).then(|| recent_avg / baseline_avg)
 }
 
-fn rsi(candles: &[Candle], period: usize) -> Option<f64> {
-    if candles.len() <= period {
+fn exponential_moving_average(candles: &[Candle], period: usize) -> Option<f64> {
+    if candles.len() < period.min(12) || period == 0 || candles.is_empty() {
         return None;
     }
-    let mut gains = 0.0;
-    let mut losses = 0.0;
-    let start = candles.len() - period;
-    for index in start..candles.len() {
+    let alpha = 2.0 / (period as f64 + 1.0);
+    let seed_len = period.min(candles.len());
+    let mut ema = candles[..seed_len].iter().map(|x| x.close).sum::<f64>() / seed_len as f64;
+    for candle in &candles[seed_len..] {
+        ema = ema * (1.0 - alpha) + candle.close * alpha;
+    }
+    Some(ema)
+}
+
+fn rsi(candles: &[Candle], period: usize) -> Option<f64> {
+    if candles.len() <= period || period == 0 {
+        return None;
+    }
+    let mut avg_gain = 0.0;
+    let mut avg_loss = 0.0;
+    for index in 1..=period {
         let change = candles[index].close - candles[index - 1].close;
         if change > 0.0 {
-            gains += change;
+            avg_gain += change;
         } else {
-            losses -= change;
+            avg_loss -= change;
         }
     }
-    if losses == 0.0 {
+    avg_gain /= period as f64;
+    avg_loss /= period as f64;
+    for index in (period + 1)..candles.len() {
+        let change = candles[index].close - candles[index - 1].close;
+        let gain = change.max(0.0);
+        let loss = (-change).max(0.0);
+        avg_gain = (avg_gain * (period as f64 - 1.0) + gain) / period as f64;
+        avg_loss = (avg_loss * (period as f64 - 1.0) + loss) / period as f64;
+    }
+    if avg_loss == 0.0 {
         return Some(100.0);
     }
-    let rs = gains / losses;
+    let rs = avg_gain / avg_loss;
     Some(100.0 - 100.0 / (1.0 + rs))
 }
 
-fn atr_percent(candles: &[Candle], period: usize) -> Option<f64> {
-    if candles.len() <= period {
+fn wilder_atr(candles: &[Candle], period: usize) -> Option<f64> {
+    if candles.len() < 2 || period == 0 {
         return None;
     }
-    let mut total = 0.0;
-    let start = candles.len() - period;
-    for index in start..candles.len() {
+    let mut trs = Vec::with_capacity(candles.len());
+    trs.push((candles[0].high - candles[0].low).max(0.0));
+    for index in 1..candles.len() {
         let current = &candles[index];
-        let previous_close = candles[index - 1].close;
+        let prev_close = candles[index - 1].close;
         let tr = (current.high - current.low)
-            .max((current.high - previous_close).abs())
-            .max((current.low - previous_close).abs());
-        total += tr;
+            .max((current.high - prev_close).abs())
+            .max((current.low - prev_close).abs());
+        trs.push(tr);
     }
-    let close = candles.last()?.close;
-    (close > 0.0).then(|| total / period as f64 / close * 100.0)
+    let seed_len = period.min(trs.len());
+    let mut atr = trs[..seed_len].iter().sum::<f64>() / seed_len as f64;
+    for tr in &trs[seed_len..] {
+        atr = (atr * (period as f64 - 1.0) + tr) / period as f64;
+    }
+    Some(atr)
 }
 
-fn minute_structure(candles: &[Candle]) -> String {
-    let window = candles.len().min(40);
-    if window < 12 {
-        return "未知".to_string();
+#[derive(Clone, Copy)]
+struct SwingPivot {
+    price: f64,
+    is_high: bool,
+}
+
+fn swing_structure(candles: &[Candle], atr: f64) -> (String, f64) {
+    let len = candles.len();
+    if len < 12 {
+        return ("未知".to_string(), 0.0);
     }
-    let recent = &candles[candles.len() - window..];
-    let half = window / 2;
-    let first = &recent[..half];
-    let second = &recent[half..];
-    let first_high = first
-        .iter()
-        .map(|x| x.high)
-        .fold(f64::NEG_INFINITY, f64::max);
-    let second_high = second
-        .iter()
-        .map(|x| x.high)
-        .fold(f64::NEG_INFINITY, f64::max);
-    let first_low = first.iter().map(|x| x.low).fold(f64::INFINITY, f64::min);
-    let second_low = second.iter().map(|x| x.low).fold(f64::INFINITY, f64::min);
-    if second_high > first_high && second_low > first_low {
-        "上升结构".to_string()
-    } else if second_high < first_high && second_low < first_low {
-        "下降结构".to_string()
-    } else {
-        "震荡结构".to_string()
+    let window = &candles[len.saturating_sub(140)..];
+    let threshold = (atr * 1.85).max(1e-6);
+    let mut swings: Vec<SwingPivot> = Vec::new();
+    let mut dir: Option<bool> = None; // Some(true) = up, Some(false) = down
+    let mut hi_idx = 0usize;
+    let mut hi_price = window[0].high;
+    let mut lo_idx = 0usize;
+    let mut lo_price = window[0].low;
+
+    for (idx, c) in window.iter().enumerate().skip(1) {
+        match dir {
+            None => {
+                if c.high > hi_price {
+                    hi_price = c.high;
+                    hi_idx = idx;
+                }
+                if c.low < lo_price {
+                    lo_price = c.low;
+                    lo_idx = idx;
+                }
+                if hi_price - lo_price >= threshold && hi_idx != lo_idx {
+                    if hi_idx > lo_idx {
+                        swings.push(SwingPivot {
+                            price: lo_price,
+                            is_high: false,
+                        });
+                        dir = Some(true);
+                    } else {
+                        swings.push(SwingPivot {
+                            price: hi_price,
+                            is_high: true,
+                        });
+                        dir = Some(false);
+                    }
+                }
+            }
+            Some(true) => {
+                if c.high >= hi_price {
+                    hi_price = c.high;
+                    hi_idx = idx;
+                } else if hi_price - c.low >= threshold && idx.saturating_sub(hi_idx) >= 2 {
+                    swings.push(SwingPivot {
+                        price: hi_price,
+                        is_high: true,
+                    });
+                    dir = Some(false);
+                    lo_idx = idx;
+                    lo_price = c.low;
+                }
+            }
+            Some(false) => {
+                if c.low <= lo_price {
+                    lo_price = c.low;
+                    lo_idx = idx;
+                } else if c.high - lo_price >= threshold && idx.saturating_sub(lo_idx) >= 2 {
+                    swings.push(SwingPivot {
+                        price: lo_price,
+                        is_high: false,
+                    });
+                    dir = Some(true);
+                    hi_idx = idx;
+                    hi_price = c.high;
+                }
+            }
+        }
     }
+
+    if let Some(last) = swings.last().copied() {
+        if !last.is_high && hi_price - last.price >= atr * 1.6 {
+            swings.push(SwingPivot {
+                price: hi_price,
+                is_high: true,
+            });
+        } else if last.is_high && last.price - lo_price >= atr * 1.6 {
+            swings.push(SwingPivot {
+                price: lo_price,
+                is_high: false,
+            });
+        }
+    }
+
+    let highs: Vec<f64> = swings
+        .iter()
+        .filter(|s| s.is_high)
+        .map(|s| s.price)
+        .collect();
+    let lows: Vec<f64> = swings
+        .iter()
+        .filter(|s| !s.is_high)
+        .map(|s| s.price)
+        .collect();
+    let latest_close = window.last().map(|c| c.close).unwrap_or(0.0);
+    let tol = atr * 0.15;
+
+    if highs.len() >= 2 && lows.len() >= 2 {
+        let hh = highs[highs.len() - 1] > highs[highs.len() - 2] + tol;
+        let lh = highs[highs.len() - 1] < highs[highs.len() - 2] - tol;
+        let hl = lows[lows.len() - 1] > lows[lows.len() - 2] + tol;
+        let ll = lows[lows.len() - 1] < lows[lows.len() - 2] - tol;
+        let broke_hl = latest_close < lows[lows.len() - 1] - tol;
+        let broke_lh = latest_close > highs[highs.len() - 1] + tol;
+
+        if (hh && hl && !broke_hl) || (hl && broke_lh) {
+            return ("上升结构".to_string(), 22.0);
+        }
+        if (lh && ll && !broke_lh) || (lh && broke_hl) {
+            return ("下降结构".to_string(), -22.0);
+        }
+        if hh && hl && broke_hl {
+            return ("多头结构转弱".to_string(), -12.0);
+        }
+        if lh && ll && broke_lh {
+            return ("空头结构反转".to_string(), 12.0);
+        }
+        if lh && hl {
+            return ("收敛结构".to_string(), 0.0);
+        }
+    }
+
+    // Fallback directional efficiency for smooth persistent trends without 2*ATR pullbacks
+    let eff_slice = &window[window.len().saturating_sub(40)..];
+    let net = eff_slice.last().map(|c| c.close).unwrap_or(0.0) - eff_slice[0].close;
+    let path: f64 = eff_slice
+        .windows(2)
+        .map(|pair| (pair[1].close - pair[0].close).abs())
+        .sum();
+    let efficiency = if path > 0.0 { net.abs() / path } else { 0.0 };
+    if net.abs() >= atr * 2.2 && efficiency >= 0.30 {
+        if net > 0.0 {
+            return ("上升结构".to_string(), 20.0);
+        } else {
+            return ("下降结构".to_string(), -20.0);
+        }
+    }
+
+    ("震荡结构".to_string(), 0.0)
 }
 
 fn round2(value: f64) -> f64 {
@@ -861,6 +1094,36 @@ mod tests {
         assert!(result.vwap_distance_pct.is_none());
         assert!(result.ma_fast.is_some());
         assert!(result.rsi14.is_some());
+    }
+
+    #[test]
+    fn intraday_analysis_flags_counter_daily_downtrend_bounce() {
+        let daily_candles = (1..=45)
+            .map(|i| {
+                let mut item = candle(2.0 - i as f64 * 0.02, i);
+                item.date = 20260100 + i;
+                item.high = item.close + 0.015;
+                item.low = item.close - 0.015;
+                item
+            })
+            .collect::<Vec<_>>();
+        let minute_candles = (1..=60)
+            .map(|i| {
+                let mut item = candle(1.05 + i as f64 * 0.002, i);
+                item.date = 20260201;
+                item.high = item.close + 0.004;
+                item.low = item.close - 0.004;
+                item
+            })
+            .collect::<Vec<_>>();
+        let standalone = analyze_intraday(&minute_candles);
+        let with_daily = analyze_intraday_with_daily(&minute_candles, &daily_candles);
+        assert!(with_daily.score < standalone.score);
+        assert_eq!(with_daily.confidence, "低");
+        assert!(with_daily
+            .risks
+            .iter()
+            .any(|item| item.contains("日线处于空头压制")));
     }
 
     #[test]

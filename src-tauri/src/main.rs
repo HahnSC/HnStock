@@ -9,7 +9,8 @@ mod sectorflow;
 mod store;
 
 use analysis::{
-    analyze_capital, analyze_intraday, analyze_monthly, analyze_period_candles, combine_overall,
+    analyze_capital, analyze_intraday_with_daily, analyze_monthly, analyze_period_candles,
+    combine_overall,
 };
 use auth::{now_ms, AuthManager};
 use futu::{normalize_symbol, parse_candles, FutuClient};
@@ -267,6 +268,10 @@ fn intraday_ktype(ktype: i32) -> bool {
     )
 }
 
+fn subminute_ktype(ktype: i32) -> bool {
+    matches!(ktype, 101 | 105 | 110 | 115 | 130 | 145)
+}
+
 async fn load_klines_inner(
     input_symbol: &str,
     ktype: i32,
@@ -339,6 +344,49 @@ async fn load_cached_kline_candles(
         .map_err(error_string)
 }
 
+/// Load one page of older history strictly before `before_time_key` (epoch ms).
+/// The Futu history endpoint caps every response at 370 bars, so deep history is paged
+/// backwards one request at a time and merged into the SQLite cache. Second-level ktypes
+/// have no server-side history beyond the current session and return empty.
+#[tauri::command]
+async fn load_candle_history_page(
+    input_symbol: String,
+    ktype: i32,
+    before_time_key: i64,
+    state: State<'_, AppState>,
+) -> Result<Vec<Candle>, String> {
+    if !supported_ktype(ktype) {
+        return Err(format!("不支持的 K 线周期 ktype={ktype}"));
+    }
+    if subminute_ktype(ktype) || before_time_key <= 0 {
+        return Ok(Vec::new());
+    }
+    let symbol = normalize_symbol(&input_symbol);
+
+    // `end` is only a coarse paging cursor for the API: candles are filtered strictly
+    // by time_key afterwards, so timezone slack around the date boundary is harmless.
+    let end = chrono::DateTime::from_timestamp_millis(before_time_key + 86_400_000)
+        .unwrap_or_default()
+        .format("%Y-%m-%d")
+        .to_string();
+
+    if let Ok(value) = state
+        .futu
+        .history_kline_until(&symbol, ktype, 370, &end)
+        .await
+    {
+        let page = parse_candles(&value);
+        if !page.is_empty() {
+            let _ = state.store.insert_candles(&symbol, ktype, &page);
+        }
+    }
+
+    state
+        .store
+        .load_candles_before(&symbol, ktype, before_time_key, 370)
+        .map_err(error_string)
+}
+
 #[tauri::command]
 async fn load_intraday_candles(
     input_symbol: String,
@@ -354,7 +402,10 @@ async fn analyze_timeframe_candles(
     candles: Vec<Candle>,
     timeframe: Option<String>,
 ) -> Result<models::IntradayAnalysis, String> {
-    let use_session_vwap = !matches!(timeframe.as_deref(), Some("1D" | "1W" | "1M" | "1Q" | "1Y"));
+    let use_session_vwap = !matches!(
+        timeframe.as_deref(),
+        Some("60m" | "120m" | "180m" | "240m" | "1D" | "1W" | "1M" | "1Q" | "1Y")
+    );
     Ok(analyze_period_candles(&candles, use_session_vwap))
 }
 
@@ -480,7 +531,7 @@ async fn load_symbol_analysis(
     };
 
     let monthly = analyze_monthly(&monthly_candles);
-    let mut intraday = analyze_intraday(&minute_candles);
+    let mut intraday = analyze_intraday_with_daily(&minute_candles, &daily_candles);
     if let Some(error) = minute_error {
         intraday.risks.insert(0, error);
     } else if minute_candles.is_empty() {
@@ -623,6 +674,7 @@ fn main() {
             load_order_book,
             load_intraday_candles,
             load_cached_kline_candles,
+            load_candle_history_page,
             load_kline_candles,
             analyze_timeframe_candles,
             load_symbol_analysis,

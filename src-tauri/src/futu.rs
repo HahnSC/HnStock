@@ -2,6 +2,8 @@ use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
 use serde_json::Value;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 
 use crate::auth::AuthManager;
 use crate::market::rest_autype;
@@ -9,30 +11,67 @@ use crate::models::Candle;
 
 const API_BASE: &str = "https://webapi.futunn.com";
 pub const QUOTE_WS_URL: &str = "wss://webapi-quote.futunn.com/ws";
+// Futu's quote API enforces a strict sliding-window rate limit (a burst of ~7 rapid
+// requests already triggers `rate limit exceeded`). Serialize request start times and
+// retry with backoff so bursts of timeframe switches degrade into slower loads instead
+// of missing K-line data.
+const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(750);
+const MAX_RATE_LIMIT_RETRIES: u32 = 4;
 
 #[derive(Clone)]
 pub struct FutuClient {
     http: Client,
     auth: Arc<AuthManager>,
+    throttle: Arc<Mutex<Instant>>,
 }
 
 impl FutuClient {
     pub fn new(http: Client, auth: Arc<AuthManager>) -> Self {
-        Self { http, auth }
+        Self {
+            http,
+            auth,
+            throttle: Arc::new(Mutex::new(Instant::now() - MIN_REQUEST_INTERVAL)),
+        }
     }
 
     pub async fn access_token(&self) -> Result<String> {
         self.auth.access_token().await
     }
 
-    pub async fn get_json(&self, path: &str, query: &[(&str, String)]) -> Result<Value> {
+    async fn throttle_turn(&self) {
+        let wait = {
+            let mut last = self.throttle.lock().await;
+            let now = Instant::now();
+            let earliest = *last + MIN_REQUEST_INTERVAL;
+            if earliest > now {
+                *last = earliest;
+                Some(earliest - now)
+            } else {
+                *last = now;
+                None
+            }
+        };
+        if let Some(wait) = wait {
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    async fn send_once(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&Value>,
+    ) -> Result<Value> {
         let token = self.auth.access_token().await?;
         let url = format!("{}{}", API_BASE, path);
-        let response = self
-            .http
-            .get(&url)
-            .bearer_auth(token)
-            .query(query)
+        let builder = self.http.request(method, &url).bearer_auth(token);
+        let builder = if let Some(json) = body {
+            builder.json(json)
+        } else {
+            builder.query(query)
+        };
+        let response = builder
             .send()
             .await
             .with_context(|| format!("请求富途接口失败：{}", path))?;
@@ -63,42 +102,43 @@ impl FutuClient {
         Ok(value)
     }
 
-    pub async fn post_json(&self, path: &str, body: &Value) -> Result<Value> {
-        let token = self.auth.access_token().await?;
-        let url = format!("{}{}", API_BASE, path);
-        let response = self
-            .http
-            .post(&url)
-            .bearer_auth(token)
-            .json(body)
-            .send()
+    async fn request_throttled(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&Value>,
+    ) -> Result<Value> {
+        let mut attempt: u32 = 0;
+        loop {
+            self.throttle_turn().await;
+            match self.send_once(method.clone(), path, query, body).await {
+                Ok(value) => return Ok(value),
+                Err(error) => {
+                    let rate_limited = error
+                        .to_string()
+                        .to_ascii_lowercase()
+                        .contains("rate limit");
+                    if rate_limited && attempt < MAX_RATE_LIMIT_RETRIES {
+                        attempt += 1;
+                        let backoff = Duration::from_millis(1_600 * (1 << attempt));
+                        tokio::time::sleep(backoff).await;
+                        continue;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    pub async fn get_json(&self, path: &str, query: &[(&str, String)]) -> Result<Value> {
+        self.request_throttled(reqwest::Method::GET, path, query, None)
             .await
-            .with_context(|| format!("请求富途接口失败：{}", path))?;
-        let status = response.status();
-        let text = response.text().await.context("读取富途响应失败")?;
-        if !status.is_success() {
-            return Err(anyhow!(
-                "富途接口 HTTP {}：{}",
-                status,
-                compact_error(&text)
-            ));
-        }
-        let value: Value = serde_json::from_str(&text)
-            .with_context(|| format!("富途响应不是有效 JSON：{}", compact_error(&text)))?;
-        let ret_code = value
-            .get("ret_code")
-            .or_else(|| value.get("code"))
-            .and_then(|x| x.as_i64())
-            .unwrap_or(0);
-        if ret_code != 0 {
-            let message = value
-                .get("ret_msg")
-                .or_else(|| value.get("message"))
-                .and_then(|x| x.as_str())
-                .unwrap_or("未知错误");
-            return Err(anyhow!("富途接口错误 {}：{}", ret_code, message));
-        }
-        Ok(value)
+    }
+
+    pub async fn post_json(&self, path: &str, body: &Value) -> Result<Value> {
+        self.request_throttled(reqwest::Method::POST, path, &[], Some(body))
+            .await
     }
 
     pub async fn order_book(&self, symbol: &str, num: u32) -> Result<Value> {
@@ -111,26 +151,23 @@ impl FutuClient {
 
     pub async fn history_kline(&self, symbol: &str, ktype: i32, num: u32) -> Result<Value> {
         let end = chrono::Local::now().format("%Y-%m-%d").to_string();
-        let path = format!(
-            "/api/v1.0/quote/{}/history-kline",
-            urlencoding::encode(symbol)
-        );
-        self.get_json(
-            &path,
-            &[
-                ("end", end),
-                ("ktype", ktype.to_string()),
-                ("autype", rest_autype(symbol).to_string()),
-                ("num", num.to_string()),
-            ],
-        )
-        .await
+        self.history_kline_until(symbol, ktype, num, &end).await
     }
 
     pub async fn history_minute_kline(&self, symbol: &str, ktype: i32, num: u32) -> Result<Value> {
         let end = (chrono::Local::now() + chrono::Duration::days(1))
             .format("%Y-%m-%d")
             .to_string();
+        self.history_kline_until(symbol, ktype, num, &end).await
+    }
+
+    pub async fn history_kline_until(
+        &self,
+        symbol: &str,
+        ktype: i32,
+        num: u32,
+        end: &str,
+    ) -> Result<Value> {
         let path = format!(
             "/api/v1.0/quote/{}/history-kline",
             urlencoding::encode(symbol)
@@ -138,7 +175,7 @@ impl FutuClient {
         self.get_json(
             &path,
             &[
-                ("end", end),
+                ("end", end.to_string()),
                 ("ktype", ktype.to_string()),
                 ("autype", rest_autype(symbol).to_string()),
                 ("num", num.to_string()),
@@ -333,7 +370,8 @@ mod tests {
                     "low_price": 1.0,
                     "close_price": 1.15,
                     "volume": 100,
-                    "turnover": 115.0
+                    "turnover": 115.0,
+                    "last_close_price": 1.09
                 }]
             }
         });
@@ -341,6 +379,7 @@ mod tests {
         assert_eq!(candles.len(), 1);
         assert_eq!(candles[0].open, 1.1);
         assert_eq!(candles[0].close, 1.15);
+        assert_eq!(candles[0].last_close, Some(1.09));
     }
 
     #[tokio::test]
@@ -381,6 +420,60 @@ mod tests {
                 "{label} candles should be unique and sorted"
             );
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "live Futu API test; requires a locally authorized OAuth token"]
+    async fn live_history_kline_pages_backwards_beyond_370_bar_cap() {
+        use std::sync::Arc;
+
+        let http = reqwest::Client::new();
+        let auth = Arc::new(
+            crate::auth::AuthManager::new(http.clone(), &std::env::temp_dir())
+                .expect("auth manager"),
+        );
+        let client = super::FutuClient::new(http, auth);
+
+        // 1m bars only cover ~1.5 trading days per 370-bar page; walking the `end`
+        // cursor backwards must reach strictly older, non-overlapping history.
+        let latest = client
+            .history_kline_until("SH.588170", 1, 370, "2099-01-01")
+            .await
+            .expect("latest page");
+        let latest_candles = super::parse_candles(&latest);
+        assert!(
+            !latest_candles.is_empty(),
+            "latest 1m page should have candles"
+        );
+
+        let head_key = latest_candles[0].time_key;
+        let end = chrono::DateTime::from_timestamp_millis(head_key + 86_400_000)
+            .expect("valid end cursor")
+            .format("%Y-%m-%d")
+            .to_string();
+        let older = client
+            .history_kline_until("SH.588170", 1, 370, &end)
+            .await
+            .expect("older page");
+        let older_candles = super::parse_candles(&older);
+        assert!(
+            !older_candles.is_empty(),
+            "older 1m page should have candles"
+        );
+        let overlap = older_candles
+            .iter()
+            .filter(|candle| candle.time_key >= head_key)
+            .count();
+        assert!(
+            older_candles[0].time_key < head_key,
+            "older page head {} should predate latest page head {}",
+            older_candles[0].time_key,
+            head_key
+        );
+        assert!(
+            overlap <= 370,
+            "pages may overlap within one page width but older history must extend backwards"
+        );
     }
 
     #[tokio::test]

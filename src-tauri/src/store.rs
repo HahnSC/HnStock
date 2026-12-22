@@ -92,14 +92,14 @@ impl Store {
             .lock()
             .map_err(|_| anyhow::anyhow!("SQLite 锁已损坏"))?;
         let mut stmt = conn.prepare(
-            "SELECT time_key, date, open, high, low, close, volume, turnover
+            "SELECT time_key, date, open, high, low, close, volume, turnover, raw
              FROM candles
              WHERE symbol = ?1 AND ktype = ?2
              ORDER BY time_key DESC
              LIMIT ?3",
         )?;
         let rows = stmt.query_map((symbol, ktype, limit as i64), |row| {
-            Ok(Candle {
+            let mut candle = Candle {
                 time_key: row.get(0)?,
                 date: row.get(1)?,
                 open: row.get(2)?,
@@ -111,7 +111,71 @@ impl Store {
                 last_close: None,
                 change_rate: None,
                 name: None,
-            })
+            };
+            if let Ok(raw) = row.get::<_, String>(8) {
+                if let Ok(raw_candle) = serde_json::from_str::<Candle>(&raw) {
+                    candle.last_close = raw_candle.last_close;
+                    candle.change_rate = raw_candle.change_rate.or_else(|| {
+                        candle
+                            .last_close
+                            .filter(|previous| *previous > 0.0)
+                            .map(|previous| (candle.close / previous - 1.0) * 100.0)
+                    });
+                    candle.name = raw_candle.name;
+                }
+            }
+            Ok(candle)
+        })?;
+        let mut candles = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        candles.reverse();
+        Ok(candles)
+    }
+
+    pub fn load_candles_before(
+        &self,
+        symbol: &str,
+        ktype: i32,
+        before_time_key: i64,
+        limit: usize,
+    ) -> Result<Vec<Candle>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite 锁已损坏"))?;
+        let mut stmt = conn.prepare(
+            "SELECT time_key, date, open, high, low, close, volume, turnover, raw
+             FROM candles
+             WHERE symbol = ?1 AND ktype = ?2 AND time_key < ?3
+             ORDER BY time_key DESC
+             LIMIT ?4",
+        )?;
+        let rows = stmt.query_map((symbol, ktype, before_time_key, limit as i64), |row| {
+            let mut candle = Candle {
+                time_key: row.get(0)?,
+                date: row.get(1)?,
+                open: row.get(2)?,
+                high: row.get(3)?,
+                low: row.get(4)?,
+                close: row.get(5)?,
+                volume: row.get(6)?,
+                turnover: row.get(7)?,
+                last_close: None,
+                change_rate: None,
+                name: None,
+            };
+            if let Ok(raw) = row.get::<_, String>(8) {
+                if let Ok(raw_candle) = serde_json::from_str::<Candle>(&raw) {
+                    candle.last_close = raw_candle.last_close;
+                    candle.change_rate = raw_candle.change_rate.or_else(|| {
+                        candle
+                            .last_close
+                            .filter(|previous| *previous > 0.0)
+                            .map(|previous| (candle.close / previous - 1.0) * 100.0)
+                    });
+                    candle.name = raw_candle.name;
+                }
+            }
+            Ok(candle)
         })?;
         let mut candles = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         candles.reverse();
@@ -130,9 +194,24 @@ impl Store {
         let mut count = 0;
         {
             let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO candles
+                "INSERT INTO candles
                  (symbol, ktype, time_key, date, open, high, low, close, volume, turnover, raw)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(symbol, ktype, time_key) DO UPDATE SET
+                   date = excluded.date,
+                   open = excluded.open,
+                   high = excluded.high,
+                   low = excluded.low,
+                   close = excluded.close,
+                   volume = excluded.volume,
+                   turnover = excluded.turnover,
+                   raw = CASE
+                     WHEN json_extract(excluded.raw, '$.last_close') IS NOT NULL THEN excluded.raw
+                     ELSE json_patch(excluded.raw, json_object(
+                       'last_close', json_extract(candles.raw, '$.last_close'),
+                       'name', json_extract(candles.raw, '$.name')
+                     ))
+                   END",
             )?;
             for candle in candles {
                 stmt.execute((
@@ -159,7 +238,7 @@ impl Store {
                ORDER BY time_key DESC
                LIMIT ?3
              )",
-            (symbol, ktype, 1_000_i64),
+            (symbol, ktype, 2_400_i64),
         )?;
         tx.commit()?;
         Ok(count)
@@ -341,10 +420,51 @@ mod tests {
     }
 
     #[test]
+    fn candle_cache_preserves_last_close_when_realtime_update_replaces_row() {
+        let path = temp_db_path("candle-last-close");
+        let store = Store::open(&path).expect("open store");
+        let initial = Candle {
+            time_key: 1,
+            date: 20240102,
+            open: 1.0,
+            high: 1.1,
+            low: 0.9,
+            close: 1.05,
+            volume: 10.0,
+            turnover: 10.0,
+            last_close: Some(0.98),
+            change_rate: Some(7.14),
+            name: Some("测试".to_string()),
+        };
+        store
+            .insert_candles("SH.588170", 1, std::slice::from_ref(&initial))
+            .expect("insert initial");
+        let realtime_update = Candle {
+            close: 1.06,
+            last_close: None,
+            change_rate: None,
+            name: None,
+            ..initial
+        };
+        store
+            .insert_candles("SH.588170", 1, &[realtime_update])
+            .expect("insert realtime update");
+        let retained = store
+            .load_candles("SH.588170", 1, 10)
+            .expect("load candles");
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].close, 1.06);
+        assert_eq!(retained[0].last_close, Some(0.98));
+        assert!((retained[0].change_rate.unwrap() - 8.163_265_306_122_45).abs() < 1e-9);
+        assert_eq!(retained[0].name.as_deref(), Some("测试"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn candle_cache_is_trimmed_to_recent_rows() {
         let path = temp_db_path("candle-retention");
         let store = Store::open(&path).expect("open store");
-        let candles = (0..1_050)
+        let candles = (0..2_450)
             .map(|index| Candle {
                 time_key: index,
                 date: 20240102,
@@ -363,11 +483,47 @@ mod tests {
             .insert_candles("SH.588170", 101, &candles)
             .expect("insert candles");
         let retained = store
-            .load_candles("SH.588170", 101, 2_000)
+            .load_candles("SH.588170", 101, 3_000)
             .expect("load candles");
-        assert_eq!(retained.len(), 1_000);
+        assert_eq!(retained.len(), 2_400);
         assert_eq!(retained.first().map(|x| x.time_key), Some(50));
-        assert_eq!(retained.last().map(|x| x.time_key), Some(1_049));
+        assert_eq!(retained.last().map(|x| x.time_key), Some(2_449));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn candle_cache_loads_pages_before_a_time_key() {
+        let path = temp_db_path("candle-history-page");
+        let store = Store::open(&path).expect("open store");
+        let candles = (1..=50)
+            .map(|index| Candle {
+                time_key: index * 60_000,
+                date: 20240102,
+                open: 1.0,
+                high: 1.1,
+                low: 0.9,
+                close: 1.0,
+                volume: 10.0,
+                turnover: 10.0,
+                last_close: None,
+                change_rate: None,
+                name: None,
+            })
+            .collect::<Vec<_>>();
+        store
+            .insert_candles("SH.588170", 1, &candles)
+            .expect("insert candles");
+        let page = store
+            .load_candles_before("SH.588170", 1, 31 * 60_000, 10)
+            .expect("load page");
+        assert_eq!(page.len(), 10);
+        assert_eq!(page.first().map(|x| x.time_key), Some(21 * 60_000));
+        assert_eq!(page.last().map(|x| x.time_key), Some(30 * 60_000));
+        assert!(page.iter().all(|x| x.time_key < 31 * 60_000));
+        let empty = store
+            .load_candles_before("SH.588170", 1, 60_000, 10)
+            .expect("load empty page");
+        assert!(empty.is_empty());
         let _ = std::fs::remove_file(path);
     }
 

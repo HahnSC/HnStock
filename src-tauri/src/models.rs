@@ -52,7 +52,8 @@ impl Candle {
             close: json_f64(value, "close").or_else(|| json_f64(value, "close_price"))?,
             volume,
             turnover: json_f64(value, "turnover").unwrap_or(0.0),
-            last_close: json_f64(value, "last_close"),
+            last_close: json_f64(value, "last_close")
+                .or_else(|| json_f64(value, "last_close_price")),
             change_rate: json_f64(value, "change_rate"),
             name: json_string(value, "sc_name")
                 .or_else(|| json_string(value, "tc_name"))

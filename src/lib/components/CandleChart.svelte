@@ -41,6 +41,7 @@
   export let reserveOrderBookSpace = true;
   export let secondsVisible = false;
   export let viewScaleKey = 'default';
+  export let onNearLeftEdge: (() => void) | undefined = undefined;
 
   const viewScaleOptions = [
     { label: 'x0.5', value: 0.5 },
@@ -78,7 +79,10 @@
   let overlaySeries = new Map<string, ISeriesApi<'Line'>>();
   let resizeObserver: ResizeObserver | undefined;
   let appliedRangeKey = '';
+  let appliedCandleKey = '';
   let lastDataLength = 0;
+  let lastTailTimeKey = 0;
+  let lastHeadTimeKey = 0;
   let bidBookGeometry: BookGeometry | null = null;
   let askBookGeometry: BookGeometry | null = null;
   let bookLayoutFrame = 0;
@@ -92,8 +96,15 @@
   let latestCandle: Candle | null = null;
   let viewScale: number = 1;
   let loadedViewScaleKey = '';
+  let bookScaleVolume = 0;
+  let bookScaleAt = 0;
+  let bookScaleKey = '';
 
   $: latestCandle = candles.at(-1) ?? null;
+  $: bidDepthVolume = aggregateBookVolume(orderBook?.bids ?? []);
+  $: askDepthVolume = aggregateBookVolume(orderBook?.asks ?? []);
+  $: bidDepthCount = aggregateBookCount(orderBook?.bids ?? []);
+  $: askDepthCount = aggregateBookCount(orderBook?.asks ?? []);
   $: sessionStats = intraday ? buildSessionStats(candles) : null;
   $: axisReferenceOpen = sessionStats?.open ?? null;
   $: sessionReference = intraday ? buildSessionReference(candles) : null;
@@ -131,7 +142,30 @@
     chart.priceScale('').applyOptions({ scaleMargins: volumeScaleMargins() });
   }
 
-  const handleVisibleRangeChange = () => scheduleBookLayout();
+  let lastEdgeTriggerAt = 0;
+  let edgeRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  const maybeTriggerLeftEdge = () => {
+    if (!onNearLeftEdge || !chart || candles.length < 100) return;
+    const range = chart.timeScale().getVisibleLogicalRange();
+    if (!range || range.from >= Math.min(48, candles.length * 0.2)) return;
+    const now = Date.now();
+    const elapsed = now - lastEdgeTriggerAt;
+    if (elapsed > 2_500) {
+      lastEdgeTriggerAt = now;
+      onNearLeftEdge();
+    } else if (!edgeRetryTimer) {
+      // Trailing edge: a hit inside the throttle window still pages once the window
+      // elapses, so fast scrolling to the edge never swallows the load.
+      edgeRetryTimer = setTimeout(() => {
+        edgeRetryTimer = null;
+        maybeTriggerLeftEdge();
+      }, 2_500 - elapsed + 50);
+    }
+  };
+  const handleVisibleRangeChange = () => {
+    scheduleBookLayout();
+    maybeTriggerLeftEdge();
+  };
 
   onMount(() => {
     chart = createChart(container, {
@@ -207,9 +241,18 @@
     resizeObserver.observe(container);
     chart.timeScale().subscribeVisibleLogicalRangeChange(handleVisibleRangeChange);
     updateSeries();
+    if (import.meta.env.DEV) {
+      const registry = ((window as unknown as { __hnCharts?: Record<string, unknown> }).__hnCharts ??= {});
+      registry[viewScaleKey || 'default'] = chart;
+    }
   });
 
   onDestroy(() => {
+    if (import.meta.env.DEV) {
+      const registry = (window as unknown as { __hnCharts?: Record<string, unknown> }).__hnCharts;
+      if (registry) delete registry[viewScaleKey || 'default'];
+    }
+    if (edgeRetryTimer) clearTimeout(edgeRetryTimer);
     resizeObserver?.disconnect();
     chart?.timeScale().unsubscribeVisibleLogicalRangeChange(handleVisibleRangeChange);
     if (bookLayoutFrame) cancelAnimationFrame(bookLayoutFrame);
@@ -234,47 +277,115 @@
       bidBookGeometry = null;
       askBookGeometry = null;
       lastDataLength = 0;
+      lastTailTimeKey = 0;
+      lastHeadTimeKey = 0;
       appliedRangeKey = '';
+      appliedCandleKey = '';
       scheduleBookLayout();
       return;
     }
-    const visibleRange = chart.timeScale().getVisibleLogicalRange();
-    const previousRangeWidth = visibleRange ? visibleRange.to - visibleRange.from : null;
+
+    const candleKey = `${candleDataFingerprint(candles)}|${showVolume ? 1 : 0}|${multiDayVolume ? 1 : 0}|${intraday ? 1 : 0}`;
+    const candlesChanged = candleKey !== appliedCandleKey;
+    const rawVisibleRange = candlesChanged ? chart.timeScale().getVisibleLogicalRange() : null;
+    const appendedCount = lastTailTimeKey > 0 ? countNewTailCandles(candles, lastTailTimeKey) : 0;
+    const removedCount = lastDataLength > 0
+      ? Math.max(0, lastDataLength + appendedCount - candles.length)
+      : 0;
+    // History paging prepends older candles ahead of the previous head: logical indices shift
+    // right by that count, so the preserved viewport must shift with it to avoid a visual jump.
+    const prependedCount = lastHeadTimeKey > 0 && candles.length && candles[0]!.time_key < lastHeadTimeKey
+      ? countLeadingCandles(candles, lastHeadTimeKey)
+      : 0;
+    const indexShift = prependedCount - removedCount;
+    const visibleRange = rawVisibleRange
+      ? { from: rawVisibleRange.from + indexShift, to: rawVisibleRange.to + indexShift }
+      : null;
+    const geometry = scaledRangeGeometry();
+    const expectedLatestEnd = lastDataLength + geometry.rightSlots;
     const wasFollowingLatest = lastDataLength === 0
-      || !visibleRange
-      || visibleRange.to >= lastDataLength - 0.75;
-    candleSeries.setData(candles.map((item) => ({
-      time: chartTime(item),
-      open: item.open,
-      high: item.high,
-      low: item.low,
-      close: item.close
-    })));
-    const dayOrder = orderedDayKeys(candles);
-    const latestDay = dayOrder.at(-1);
-    volumeSeries.setData(showVolume ? candles.map((item) => ({
-      time: chartTime(item),
-      value: item.volume,
-      color: volumeColor(item, dayOrder, latestDay)
-    })) : []);
-    const averageData = showVolume && intraday && multiDayVolume ? buildPreviousDayVolumeAverage(candles) : [];
-    volumeAverageSeries?.setData(averageData);
-    showVolumeAverage = averageData.length > 1;
+      || !rawVisibleRange
+      || Math.abs(rawVisibleRange.to - expectedLatestEnd) <= 0.45;
+    if (candlesChanged) {
+      candleSeries.setData(candles.map((item) => ({
+        time: chartTime(item),
+        open: item.open,
+        high: item.high,
+        low: item.low,
+        close: item.close
+      })));
+      const dayOrder = orderedDayKeys(candles);
+      const latestDay = dayOrder.at(-1);
+      volumeSeries.setData(showVolume ? candles.map((item) => ({
+        time: chartTime(item),
+        value: item.volume,
+        color: volumeColor(item, dayOrder, latestDay)
+      })) : []);
+      const averageData = showVolume && intraday && multiDayVolume ? buildPreviousDayVolumeAverage(candles) : [];
+      volumeAverageSeries?.setData(averageData);
+      showVolumeAverage = averageData.length > 1;
+      updateVisibleRange(wasFollowingLatest, visibleRange);
+      appliedCandleKey = candleKey;
+      lastDataLength = candles.length;
+      lastTailTimeKey = candles.at(-1)?.time_key ?? 0;
+      lastHeadTimeKey = candles[0]?.time_key ?? 0;
+    }
     syncOverlays();
     syncMarkers();
-    updateVisibleRange(wasFollowingLatest, previousRangeWidth);
-    lastDataLength = candles.length;
     scheduleBookLayout();
   }
 
-  function updateVisibleRange(followLatest: boolean, previousRangeWidth: number | null) {
+
+  function countNewTailCandles(items: Candle[], previousTailTimeKey: number): number {
+    let count = 0;
+    for (let index = items.length - 1; index >= 0; index -= 1) {
+      if ((items[index]?.time_key ?? 0) <= previousTailTimeKey) break;
+      count += 1;
+    }
+    return count;
+  }
+
+  function countLeadingCandles(items: Candle[], previousHeadTimeKey: number): number {
+    let count = 0;
+    for (const item of items) {
+      if (item.time_key >= previousHeadTimeKey) break;
+      count += 1;
+    }
+    return count;
+  }
+
+  function candleDataFingerprint(items: Candle[]): string {
+    return items
+      .map((item) => [
+        item.time_key,
+        item.date,
+        item.open,
+        item.high,
+        item.low,
+        item.close,
+        item.volume,
+        item.last_close ?? 0
+      ].join(':'))
+      .join('|');
+  }
+
+  function updateVisibleRange(
+    followLatest: boolean,
+    previousRange: { from: number; to: number } | null
+  ) {
     if (!chart) return;
     if (!candles.length) return;
     const needsInitialRange = appliedRangeKey !== resetKey;
-    if (!needsInitialRange && !followLatest) return;
+    if (!needsInitialRange && !followLatest) {
+      if (previousRange) {
+        chart.timeScale().setVisibleLogicalRange(previousRange);
+      }
+      return;
+    }
     const geometry = scaledRangeGeometry();
     if (geometry.baseWidth > 2 && candles.length > geometry.baseWidth) {
       const defaultWidth = geometry.baseWidth + geometry.rightSlots;
+      const previousRangeWidth = previousRange ? previousRange.to - previousRange.from : null;
       const width = needsInitialRange
         ? defaultWidth
         : Math.min(Math.max(previousRangeWidth ?? defaultWidth, 8), candles.length + geometry.rightSlots + 2);
@@ -470,9 +581,10 @@
       return;
     }
 
-    const maxVolume = Math.max(1, bid?.volume ?? 0, ask?.volume ?? 0);
+    const currentMaxVolume = Math.max(1, bidDepthVolume, askDepthVolume);
+    const scaleVolume = normalizedBookScale(currentMaxVolume, orderBook?.time_ms ?? Date.now());
     const maxBarHeight = Math.min(58, Math.max(30, height * 0.11));
-    const heightFor = (volume: number) => Math.max(6, maxBarHeight * (volume / maxVolume));
+    const heightFor = (volume: number) => Math.max(6, maxBarHeight * (volume / scaleVolume));
     const geometryFor = (
       price: number,
       volume: number,
@@ -493,8 +605,8 @@
         labelY: direction === 'up' ? barY - 4 : priceY + maxBarHeight + 6
       };
     };
-    bidBookGeometry = bid ? geometryFor(bid.price, bid.volume, 'down', x) : null;
-    askBookGeometry = ask ? geometryFor(ask.price, ask.volume, 'up', x + columnWidth + columnGap) : null;
+    bidBookGeometry = bid ? geometryFor(bid.price, bidDepthVolume, 'down', x) : null;
+    askBookGeometry = ask ? geometryFor(ask.price, askDepthVolume, 'up', x + columnWidth + columnGap) : null;
   }
 
   function updateSessionReferenceTagLayout() {
@@ -539,9 +651,34 @@
       .replace(/(\.\d)0(?=[万亿])/, '$1');
   }
 
+  function aggregateBookVolume(levels: Array<{ volume: number }>, depth = 5): number {
+    return levels.slice(0, depth).reduce((sum, level) => sum + Math.max(0, level.volume), 0);
+  }
+
+  function aggregateBookCount(levels: Array<{ order_count: number | null }>, depth = 5): number | null {
+    const counts = levels.slice(0, depth).map((level) => level.order_count).filter((count): count is number => count !== null);
+    if (!counts.length) return null;
+    return counts.reduce((sum, count) => sum + count, 0);
+  }
+
+  function normalizedBookScale(currentMax: number, timeMs: number): number {
+    if (bookScaleKey !== resetKey) {
+      bookScaleKey = resetKey;
+      bookScaleVolume = 0;
+      bookScaleAt = 0;
+    }
+    if (bookScaleVolume > 0 && bookScaleAt > 0 && timeMs >= bookScaleAt) {
+      const elapsedSeconds = (timeMs - bookScaleAt) / 1000;
+      bookScaleVolume *= Math.pow(0.5, elapsedSeconds / 18);
+    }
+    bookScaleVolume = Math.max(1, bookScaleVolume, currentMax);
+    bookScaleAt = timeMs;
+    return bookScaleVolume;
+  }
+
   function bookTitle(side: '买' | '卖', price: number, volume: number, count: number | null): string {
-    const countText = count === null ? '订单数不可用' : `${count} 笔订单`;
-    return `${side}一 ${formatChartPrice(price)}，挂单 ${formatAmount(volume)}股，${countText}，更新于 ${formatTime(orderBook?.time_ms ?? 0)}`;
+    const countText = count === null ? '订单数不可用' : `前五档合计 ${count} 笔订单`;
+    return `${side}一价 ${formatChartPrice(price)}；${side}侧前五档累计挂单 ${formatAmount(volume)}股，${countText}，更新于 ${formatTime(orderBook?.time_ms ?? 0)}`;
   }
 
   function provideAutoscale(base: () => AutoscaleInfo | null): AutoscaleInfo | null {
@@ -549,6 +686,9 @@
     if (!result?.priceRange) return result;
     if (viewScale !== 1) return scaleAutoscaleAroundLatest(result);
     if (!intraday) return result;
+    // Session open/previous-close references belong to the latest session only:
+    // when browsing older history they must not stretch autoscale and compress the candles.
+    if (!isLatestCandleVisible()) return result;
     const reference = buildSessionReference(candles);
     if (!reference) return result;
     const prices: number[] = [];
@@ -650,10 +790,10 @@
     const first = items[firstIndex]!;
     if (!(first.open > 0)) return null;
     const prior = firstIndex > 0 ? items[firstIndex - 1] : null;
-    const previousClose = prior && prior.close > 0
-      ? prior.close
-      : first.last_close && first.last_close > 0
-        ? first.last_close
+    const previousClose = first.last_close && first.last_close > 0
+      ? first.last_close
+      : prior && prior.close > 0
+        ? prior.close
         : null;
     return {
       open: first.open,
@@ -687,18 +827,28 @@
     return `${base}/${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%`;
   }
 
-  function buildSessionStats(items: Candle[]): { close: number; open: number; change: number; pct: number } | null {
+  function buildSessionStats(items: Candle[]): {
+    close: number;
+    open: number;
+    previousClose: number | null;
+    openChange: number;
+    openPct: number;
+    previousChange: number | null;
+    previousPct: number | null;
+  } | null {
     const latest = items.at(-1);
-    if (!latest) return null;
-    const latestDate = candleDateKey(latest);
-    const first = items.find((item) => candleDateKey(item) === latestDate);
-    if (!first || !(first.open > 0)) return null;
-    const change = latest.close - first.open;
+    const reference = buildSessionReference(items);
+    if (!latest || !reference) return null;
+    const openChange = latest.close - reference.open;
+    const previousChange = reference.previousClose !== null ? latest.close - reference.previousClose : null;
     return {
       close: latest.close,
-      open: first.open,
-      change,
-      pct: (change / first.open) * 100
+      open: reference.open,
+      previousClose: reference.previousClose,
+      openChange,
+      openPct: (openChange / reference.open) * 100,
+      previousChange,
+      previousPct: reference.previousClose !== null ? (previousChange! / reference.previousClose) * 100 : null
     };
   }
 
@@ -847,9 +997,14 @@
   {#if sessionStats}
     <div class="chart-stats">
       <span>最新 {formatChartPrice(sessionStats.close)}</span>
-      <strong class:positive={sessionStats.change >= 0} class:negative={sessionStats.change < 0}>
-        较开盘 {sessionStats.change >= 0 ? '+' : ''}{sessionStats.pct.toFixed(2)}%
+      <strong class:positive={sessionStats.openChange >= 0} class:negative={sessionStats.openChange < 0}>
+        较开盘 {sessionStats.openChange >= 0 ? '+' : ''}{sessionStats.openPct.toFixed(2)}%
       </strong>
+      {#if sessionStats.previousClose !== null && sessionStats.previousPct !== null}
+        <strong class:positive={(sessionStats.previousChange ?? 0) >= 0} class:negative={(sessionStats.previousChange ?? 0) < 0}>
+          较昨收 {(sessionStats.previousChange ?? 0) >= 0 ? '+' : ''}{sessionStats.previousPct.toFixed(2)}%
+        </strong>
+      {/if}
     </div>
   {/if}
   {#if showVolumeAverage}
@@ -904,10 +1059,10 @@
     ></div>
     <div
       class="book-tag bid"
-      title={bookTitle('买', bestBid.price, bestBid.volume, bestBid.order_count)}
+      title={bookTitle('买', bestBid.price, bidDepthVolume, bidDepthCount)}
       style={`left:${bidBookGeometry.labelX}px;top:${bidBookGeometry.labelY}px`}
     >
-      买{formatCompactAmount(bestBid.volume)}
+      买5档 {formatCompactAmount(bidDepthVolume)}
     </div>
   {/if}
   {#if askBookGeometry && bestAsk}
@@ -921,10 +1076,10 @@
     ></div>
     <div
       class="book-tag ask"
-      title={bookTitle('卖', bestAsk.price, bestAsk.volume, bestAsk.order_count)}
+      title={bookTitle('卖', bestAsk.price, askDepthVolume, askDepthCount)}
       style={`left:${askBookGeometry.labelX}px;top:${askBookGeometry.labelY}px`}
     >
-      卖{formatCompactAmount(bestAsk.volume)}
+      卖5档 {formatCompactAmount(askDepthVolume)}
     </div>
   {/if}
 </div>
