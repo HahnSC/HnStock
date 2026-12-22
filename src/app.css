@@ -1358,6 +1358,69 @@ ul.risk {
   font-weight: 650;
 }
 
+.metric-grid strong.session-price-metric {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  align-items: baseline;
+  white-space: normal;
+}
+
+.metric-grid strong.session-price-metric > span {
+  margin: 0;
+  color: #e4edf4;
+  font-size: 13px;
+}
+
+.pa-mtf-summary {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border: 1px solid rgba(125, 211, 252, 0.16);
+  border-radius: 10px;
+  background: rgba(15, 23, 34, 0.65);
+}
+
+.pa-mtf-row {
+  display: grid;
+  grid-template-columns: 62px 1fr;
+  gap: 8px;
+  align-items: baseline;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.pa-mtf-row > span {
+  color: #7c8e9e;
+  font-size: 10px;
+}
+
+.pa-mtf-row > strong {
+  color: #dbe7f0;
+  font-weight: 600;
+}
+
+.pa-align-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-style: normal;
+  font-weight: 700;
+}
+
+.pa-align-badge.aligned {
+  background: rgba(52, 211, 153, 0.16);
+  color: #6ee7b7;
+}
+
+.pa-align-badge.counter {
+  background: rgba(251, 191, 36, 0.16);
+  color: #fcd34d;
+}
+
 .book-inline-status {
   margin-top: 7px;
   color: #687989;

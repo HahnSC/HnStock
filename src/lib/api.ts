@@ -60,6 +60,11 @@ export function loadCachedKlineCandles(inputSymbol: string, ktype: number, num =
   return invoke<Candle[]>('load_cached_kline_candles', { inputSymbol, ktype, num });
 }
 
+export function loadCandleHistoryPage(inputSymbol: string, ktype: number, beforeTimeKey: number): Promise<Candle[]> {
+  requireTauri();
+  return invoke<Candle[]>('load_candle_history_page', { inputSymbol, ktype, beforeTimeKey });
+}
+
 export function analyzeTimeframeCandles(candles: Candle[], timeframe: import('./types').Timeframe): Promise<import('./types').IntradayAnalysis> {
   requireTauri();
   return invoke<import('./types').IntradayAnalysis>('analyze_timeframe_candles', { candles, timeframe });

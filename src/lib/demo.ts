@@ -3,9 +3,11 @@ import { timeframeConfigs } from './timeframes';
 import type { AnalysisPayload, Candle, IntradayPeriod, SectorDimension, SectorFlowDetail, SectorFlowItem, SectorFlowResponse, SectorFlowSeriesResponse, SectorFlowStock, Timeframe } from './types';
 
 export function createDemoAnalysis(): AnalysisPayload {
-  const monthlyCandles = makeCandles(36, 30 * 24 * 3600 * 1000, 1.0, 0.009);
-  const dailyCandles = makeCandles(280, 24 * 3600 * 1000, 0.92, 0.0022);
-  const minuteCandles = makeSessionMinuteCandles(263, 5, monthlyCandles.at(-1)?.close ?? 1.3, 0.0012);
+  const rawMinuteCandles = makeSessionMinuteCandles(263, 5, 1.38, 0.0012);
+  const targetClose = rawMinuteCandles.at(-1)?.close ?? 1.923;
+  const monthlyCandles = rescaleCandles(makeCandles(36, 30 * 24 * 3600 * 1000, 1.0, 0.009), targetClose, 3);
+  const dailyCandles = rescaleCandles(makeCandles(280, 24 * 3600 * 1000, 0.92, 0.0022), targetClose, 3);
+  const minuteCandles = rawMinuteCandles;
   return {
     symbol: 'SH.588170',
     input_symbol: '588170',
@@ -463,24 +465,55 @@ export function createDemoFxAnalysis(): AnalysisPayload {
 }
 
 export function createDemoFxIntradayCandles(period: IntradayPeriod): Candle[] {
-  if (period === '1m') return makeFxMinuteCandles(370, 1, 3618, 0.00008);
-  if (period === '15m') return makeFxMinuteCandles(160, 15, 3618, 0.0012);
-  return makeFxMinuteCandles(263, 5, 3618, 0.00042);
+  const raw = period === '1m'
+    ? makeFxMinuteCandles(370, 1, 3618, 0.00008)
+    : period === '15m'
+      ? makeFxMinuteCandles(160, 15, 3618, 0.0012)
+      : makeFxMinuteCandles(263, 5, 3618, 0.00042);
+  return rescaleCandles(raw, 4080, 2);
 }
 
 export function createDemoIntradayCandles(period: IntradayPeriod): Candle[] {
   const basePrice = 1.28;
-  if (period === '1m') return makeSessionMinuteCandles(370, 1, basePrice, 0.00022);
-  if (period === '15m') return makeSessionMinuteCandles(160, 15, basePrice, 0.0032);
-  return makeSessionMinuteCandles(263, 5, basePrice, 0.0012);
+  const targetClose = makeSessionMinuteCandles(263, 5, 1.38, 0.0012).at(-1)?.close ?? 1.923;
+  const raw = period === '1m'
+    ? makeSessionMinuteCandles(370, 1, basePrice, 0.00022)
+    : period === '15m'
+      ? makeSessionMinuteCandles(160, 15, basePrice, 0.0032)
+      : makeSessionMinuteCandles(263, 5, 1.38, 0.0012);
+  return rescaleCandles(raw, targetClose, 3);
 }
 
 export function createDemoTimeframeCandles(period: Timeframe): Candle[] {
   if (period === '1m' || period === '5m' || period === '15m') return createDemoIntradayCandles(period);
+  const targetClose = makeSessionMinuteCandles(263, 5, 1.38, 0.0012).at(-1)?.close ?? 1.923;
   const config = timeframeConfigs[period];
   const count = period === '1D' ? 280 : period === '1M' ? 120 : Math.min(320, Math.max(120, config.visibleBars * 3));
   const drift = config.calendar ? 0.0018 : Math.min(0.003, Math.max(0.00004, config.durationMs / 60_000 * 0.00016));
-  return makeCandles(count, config.durationMs, 1.28, drift);
+  // Add a realistic recent pullback on 60m/240m/30m so HTF Fib retracement & confluence can be inspected in demo mode
+  const raw = makeCandles(count, config.durationMs, 1.28, drift);
+  if (period === '60m' || period === '240m' || period === '30m') {
+    const peakOffset = period === '60m' ? 9 : period === '240m' ? 5 : 14;
+    const peakIdx = Math.max(20, raw.length - 1 - peakOffset);
+    const baseLow = raw[Math.max(0, peakIdx - 28)]!.low;
+    const peakHigh = raw[peakIdx]!.high * 1.028;
+    const span = peakHigh - baseLow;
+    const retraceRatio = period === '60m' ? 0.50 : period === '240m' ? 0.382 : 0.618;
+    const desiredEnd = peakHigh - span * retraceRatio;
+    for (let i = peakIdx; i < raw.length; i += 1) {
+      const t = (i - peakIdx) / Math.max(1, raw.length - 1 - peakIdx);
+      const mid = peakHigh - (peakHigh - desiredEnd) * t;
+      const open = i === peakIdx ? raw[i]!.open : raw[i - 1]!.close;
+      raw[i] = {
+        ...raw[i]!,
+        open: round(open),
+        close: round(mid),
+        high: round(Math.max(open, mid) * (i === peakIdx ? 1.004 : 1.003)),
+        low: round(Math.min(open, mid) * 0.997)
+      };
+    }
+  }
+  return rescaleCandles(raw, targetClose, 3);
 }
 
 export function createDemoFxTimeframeCandles(period: Timeframe): Candle[] {
@@ -492,7 +525,7 @@ export function createDemoFxTimeframeCandles(period: Timeframe): Candle[] {
   }
   const count = Math.min(360, Math.max(120, config.visibleBars * 3));
   const drift = Math.min(0.0016, Math.max(0.000015, config.durationMs / 60_000 * 0.00008));
-  return makeFxStepCandles(count, config.durationMs, 3618, drift);
+  return rescaleCandles(makeFxStepCandles(count, config.durationMs, 3618, drift), 4080, 2);
 }
 
 export function createDemoSectorFlows(dimension: SectorDimension): SectorFlowResponse {
@@ -615,6 +648,50 @@ export function createDemoSectorDetail(code: string): SectorFlowDetail {
     source: 'demo:sector-flow',
     notes: ['演示数据：真实环境按成分股资金净额取净流入 / 净流出 Top5。']
   };
+}
+
+// Synthesize one page of older demo history ahead of the current series head.
+// Deterministic per time_key so repeated paging produces stable data, and each bar's
+// close chains into the next bar's open so the seam stays continuous. Used to exercise
+// the same left-edge paging path as the live backend in demo mode.
+export function createDemoHistoryPage(existing: Candle[]): Candle[] {
+  if (existing.length < 2) return [];
+  const head = existing[0]!;
+  const probe = existing.slice(0, Math.min(11, existing.length));
+  const span = probe.at(-1)!.time_key - probe[0]!.time_key;
+  const spacing = Math.max(1, Math.round(span / Math.max(1, probe.length - 1)));
+  const count = 280;
+  const digits = head.close < 10 ? 3 : 2;
+  const out: Candle[] = [];
+  let nextOpen = head.open;
+  for (let index = 0; index < count; index += 1) {
+    const timeKey = head.time_key - spacing * (index + 1);
+    const seed = Math.sin(timeKey / spacing * 12.9898) * 43758.5453;
+    const frac = seed - Math.floor(seed);
+    const seed2 = Math.sin(timeKey / spacing * 78.233) * 12543.123;
+    const frac2 = seed2 - Math.floor(seed2);
+    const close = nextOpen;
+    const drift = (frac - 0.5) * close * 0.005;
+    const open = close + drift;
+    const wick = Math.abs(drift) * 0.4 + close * 0.0008 + frac2 * close * 0.0012;
+    const moment = new Date(timeKey);
+    const date = moment.getFullYear() * 10000 + (moment.getMonth() + 1) * 100 + moment.getDate();
+    out.push({
+      time_key: timeKey,
+      date,
+      open: roundDigits(open, digits),
+      high: roundDigits(Math.max(open, close) + wick, digits),
+      low: roundDigits(Math.max(0.0001, Math.min(open, close) - wick), digits),
+      close: roundDigits(close, digits),
+      volume: head.volume > 0 ? Math.round(head.volume * (0.7 + frac2 * 0.6)) : 0,
+      turnover: 0,
+      last_close: null,
+      change_rate: null,
+      name: null
+    });
+    nextOpen = open;
+  }
+  return out.reverse();
 }
 
 function demoSector(

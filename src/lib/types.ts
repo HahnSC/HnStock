@@ -23,6 +23,8 @@ export type Timeframe =
 
 export type IntradayPeriod = Timeframe;
 
+export type PaAnchorMode = 'auto' | '30m' | '60m' | '240m' | '1D' | 'local';
+
 export interface OrderBookLevel {
   price: number;
   volume: number;
@@ -125,6 +127,14 @@ export interface IntradayAnalysis {
   structure: string;
   evidence: string[];
   risks: string[];
+  htf_context?: string | null;
+  htf_score?: number | null;
+  key_location?: string | null;
+  ltf_trigger?: string | null;
+  active_fib_summary?: string | null;
+  key_level_status?: string | null;
+  anchor_label?: string | null;
+  alignment?: 'aligned' | 'counter' | 'neutral';
 }
 
 export interface CapitalAnalysis {

@@ -4,10 +4,10 @@
   import PriceActionHelp from './lib/components/PriceActionHelp.svelte';
   import SectorFlowLines from './lib/components/SectorFlowLines.svelte';
   import {
-    analyzeTimeframeCandles,
     beginOauth,
     clearAuth,
     getAuthStatus,
+    loadCandleHistoryPage,
     loadCachedKlineCandles,
     loadKlineCandles,
     loadSectorFlowDetail as fetchSectorFlowDetail,
@@ -22,15 +22,40 @@
     startRealtime,
     stopRealtime
   } from './lib/api';
-  import { buildDailyOverlays, buildMonthlyOverlays, buildTimeframeOverlays, completedPriceActionCandles, type ChartOverlayBundle } from './lib/chartAnalysis';
-  import { createDemoAnalysis, createDemoFxAnalysis, createDemoFxTimeframeCandles, createDemoSectorDetail, createDemoSectorFlows, createDemoSectorFlowSeries, createDemoTimeframeCandles } from './lib/demo';
+  import {
+    anchorTimeframesForSelection,
+    buildDailyOverlays,
+    buildMonthlyOverlays,
+    completedPriceActionCandles,
+    evaluateMultiTimeframePriceAction,
+    supportsIntradaySessionVwap,
+    type AnchorTimeframeInput,
+    type ChartOverlayBundle,
+    type HigherTimeframeChannelInput,
+    type MultiTimeframePaOptions
+  } from './lib/chartAnalysis';
+  import { createDemoAnalysis, createDemoFxAnalysis, createDemoFxTimeframeCandles, createDemoHistoryPage, createDemoSectorDetail, createDemoSectorFlows, createDemoSectorFlowSeries, createDemoTimeframeCandles } from './lib/demo';
   import { formatAmount, formatDateNumber, formatFactorValue, formatPercent, formatPrice, formatTime, signedClass } from './lib/format';
   import { hasUsableVolume, isForexActiveAt, isForexSymbol, isForexWeekendClosedAt, nextForexCandleEnd, nextForexSessionOpen, periodCandleComplete, priceDigitsForSymbol, supportsCapitalFlow, supportsOrderBook, tradingDateKey } from './lib/market';
   import { isDailyPlusTimeframe, isSubminuteTimeframe, isTimeframe, minAutoRefreshMs, timeframeConfigs, timeframeGroups } from './lib/timeframes';
-  import type { AnalysisPayload, AuthStatus, Candle, IntradayAnalysis, OrderBookLevel, OrderBookSnapshot, OrderflowSnapshot, QuantFactor, RealtimeEvent, SectorDimension, SectorFlowDetail, SectorFlowItem, SectorFlowResponse, SectorFlowSeriesResponse, Timeframe } from './lib/types';
+  import type { AnalysisPayload, AuthStatus, Candle, IntradayAnalysis, OrderBookLevel, OrderBookSnapshot, OrderflowSnapshot, PaAnchorMode, QuantFactor, RealtimeEvent, SectorDimension, SectorFlowDetail, SectorFlowItem, SectorFlowResponse, SectorFlowSeriesResponse, Timeframe } from './lib/types';
 
   const SYMBOL_STORAGE_KEY = 'hnstockview.symbol';
   const TIMEFRAME_STORAGE_KEY = 'hnstockview.timeframe';
+  const PA_ANCHOR_STORAGE_KEY = 'hnstockview.paAnchorMode';
+
+  const paAnchorOptions: Array<{ value: PaAnchorMode; label: string; hint: string }> = [
+    { value: 'auto', label: '自动高周期', hint: '按当前周期自动匹配更高级别波段（如 1m→1H/4H/30m）计算 Fib、关键位与趋势偏置' },
+    { value: '30m', label: '30m', hint: '优先采用 30 分钟已收盘波段计算 Fib 与关键高低点' },
+    { value: '60m', label: '1H', hint: '优先采用 1 小时已收盘波段计算 Fib 与关键高低点' },
+    { value: '240m', label: '4H', hint: '优先采用 4 小时已收盘波段计算 Fib 与关键高低点' },
+    { value: '1D', label: '日线', hint: '优先采用日线已收盘波段计算 Fib 与关键高低点' },
+    { value: 'local', label: '本周期', hint: '仅使用当前查看周期自身波段计算' }
+  ];
+
+  function isPaAnchorMode(value: string): value is PaAnchorMode {
+    return paAnchorOptions.some((item) => item.value === value);
+  }
 
   function readStorage(key: string): string {
     try {
@@ -49,6 +74,9 @@
 
   const storedTimeframe = readStorage(TIMEFRAME_STORAGE_KEY);
   const initialTimeframe: Timeframe = isTimeframe(storedTimeframe) ? storedTimeframe : '5m';
+  const storedPaAnchor = readStorage(PA_ANCHOR_STORAGE_KEY);
+  let paAnchorMode: PaAnchorMode = isPaAnchorMode(storedPaAnchor) ? storedPaAnchor : 'auto';
+  let vwapSupportedForSelected = true;
   let symbol = readStorage(SYMBOL_STORAGE_KEY) || '588170';
   let normalizedSymbol = symbol.trim().toUpperCase();
   let auth: AuthStatus | null = null;
@@ -104,19 +132,22 @@
   let timeframeAnalysisPending = false;
   let timeframeOverlayPending = false;
   let timeframeChartOverlays: ChartOverlayBundle = { lines: [], markers: [] };
+  let higherTimeframeRefreshState: Partial<Record<'30m' | '60m' | '240m', { end: number; attemptedAt: number }>> = {};
   let lastAutoRefreshEnd = 0;
   let nowMs = Date.now();
   let clockTimer: number | undefined;
   let paWorker: Worker | undefined;
-  let lastOverlayTask: { candles: Candle[]; enabled: Record<string, boolean>; paItems: Candle[]; period: Timeframe } | null = null;
+  let lastOverlayTask: {
+    candles: Candle[];
+    enabled: Record<string, boolean>;
+    paItems: Candle[];
+    period: Timeframe;
+    options: MultiTimeframePaOptions;
+  } | null = null;
   let overlayThrottleTimer: number | undefined;
   let timeframeSelectTimer: number | undefined;
   let overlayRequestId = 0;
   let overlayRequestedKey = '';
-  let analysisRequestId = 0;
-  let analysisRequestedKey = '';
-  let latestAnalysisTask: { items: Candle[]; period: Timeframe } | null = null;
-  let analysisDebounceTimer: number | undefined;
   const timeframeInflight = new Map<string, Promise<Candle[]>>();
   let overlayToggles: Record<string, boolean> = {
     '5m:vwap': false,
@@ -158,11 +189,21 @@
           overlayRequestedKey = '';
           if (task) {
             window.setTimeout(() => {
-              timeframeChartOverlays = buildTimeframeOverlays(task.candles, task.enabled, task.paItems, task.period);
+              const evaluation = evaluateMultiTimeframePriceAction(
+                task.candles,
+                task.enabled,
+                task.paItems,
+                task.period,
+                task.options
+              );
+              timeframeChartOverlays = evaluation.overlays;
+              timeframeAnalysis = evaluation.analysis;
               timeframeOverlayPending = false;
+              timeframeAnalysisPending = false;
             }, 0);
           } else {
             timeframeOverlayPending = false;
+            timeframeAnalysisPending = false;
           }
         };
       } catch {
@@ -194,13 +235,13 @@
     clockTimer = window.setInterval(() => {
       nowMs = Date.now();
       maybeAutoRefreshTimeframe();
+      maybeAutoRefreshHigherTimeframeChannels();
     }, 1_000);
   });
 
   onDestroy(() => {
     unlistenRealtime?.();
     paWorker?.terminate();
-    if (analysisDebounceTimer !== undefined) window.clearTimeout(analysisDebounceTimer);
     if (overlayThrottleTimer !== undefined) window.clearTimeout(overlayThrottleTimer);
     if (timeframeSelectTimer !== undefined) window.clearTimeout(timeframeSelectTimer);
     if (sectorAutoTimer !== undefined) window.clearInterval(sectorAutoTimer);
@@ -252,21 +293,15 @@
 
   function invalidatePendingTimeframeWork() {
     overlayRequestId += 1;
-    analysisRequestId += 1;
     if (overlayThrottleTimer !== undefined) {
       window.clearTimeout(overlayThrottleTimer);
       overlayThrottleTimer = undefined;
-    }
-    if (analysisDebounceTimer !== undefined) {
-      window.clearTimeout(analysisDebounceTimer);
-      analysisDebounceTimer = undefined;
     }
     if (timeframeSelectTimer !== undefined) {
       window.clearTimeout(timeframeSelectTimer);
       timeframeSelectTimer = undefined;
     }
     lastOverlayTask = null;
-    latestAnalysisTask = null;
   }
 
   function resetTimeframeState(payload: AnalysisPayload, seeded: Partial<Record<Timeframe, Candle[]>>, networkSeeded: Timeframe[]) {
@@ -276,6 +311,8 @@
     timeframeAttempts = {};
     timeframeNetworkLoaded = Object.fromEntries(networkSeeded.map((period) => [period, true]));
     timeframeInflight.clear();
+    historyInflight.clear();
+    historyExhausted.clear();
     timeframePaInput = [];
     timeframePaInputKey = '';
     timeframeAnalysis = selectedTimeframe === '5m' ? payload.intraday : null;
@@ -283,8 +320,8 @@
     timeframeOverlayPending = false;
     timeframeChartOverlays = { lines: [], markers: [] };
     overlayRequestedKey = '';
-    analysisRequestedKey = '';
     invalidatePendingTimeframeWork();
+    higherTimeframeRefreshState = {};
     lastAutoRefreshEnd = 0;
   }
 
@@ -313,6 +350,7 @@
       orderBookError = '';
       events = [];
       void ensureTimeframeData(selectedTimeframe);
+      ensureHigherTimeframeChannelData(selectedTimeframe);
       void refreshOrderBookSnapshot();
       void ensureRealtimeAutoStart();
     } catch (error) {
@@ -357,6 +395,7 @@
       : '当前展示的是本地演示数据，用于验证界面。';
     errorMessage = '';
     void ensureTimeframeData(selectedTimeframe);
+    ensureHigherTimeframeChannelData(selectedTimeframe);
     void loadSectorFlows(true);
     void loadSectorFlowSeriesData();
   }
@@ -467,11 +506,26 @@
     (worst, item) => (!worst || item.net_inflow < worst.net_inflow ? item : worst),
     null
   );
+  $: forexMode = isForexSymbol(normalizedSymbol);
+  $: orderBookSupported = supportsOrderBook(normalizedSymbol);
+  $: capitalSupported = supportsCapitalFlow(normalizedSymbol);
+  $: volumeSupported = hasUsableVolume(normalizedSymbol);
+  $: priceDigits = priceDigitsForSymbol(normalizedSymbol);
+  $: vwapSupportedForSelected = supportsIntradaySessionVwap(selectedTimeframe, volumeSupported);
   $: activeTimeframeCandles = timeframeCandles[selectedTimeframe] ?? [];
   $: activeTimeframeConfig = timeframeConfigs[selectedTimeframe];
   $: syncTimeframePriceActionInput(activeTimeframeCandles, selectedTimeframe, nowMs);
-  $: scheduleTimeframeOverlayCalculation(activeTimeframeCandles, overlayToggles, timeframePaInput, selectedTimeframe);
-  $: scheduleSelectedTimeframeAnalysis(timeframePaInput, selectedTimeframe);
+  $: scheduleTimeframeOverlayCalculation(
+    activeTimeframeCandles,
+    overlayToggles,
+    timeframePaInput,
+    selectedTimeframe,
+    paAnchorMode,
+    timeframeCandles,
+    priceDigits,
+    volumeSupported,
+    nowMs
+  );
   $: timeframeCountdown = formatTimeframeCountdown(activeTimeframeCandles, selectedTimeframe, nowMs);
   $: activeSessionStats = sessionOpenStats(activeTimeframeCandles);
   $: dailyChartOverlays = analysis
@@ -485,11 +539,6 @@
         analysis.monthly.resistance
       )
     : { lines: [], markers: [] };
-  $: forexMode = isForexSymbol(normalizedSymbol);
-  $: orderBookSupported = supportsOrderBook(normalizedSymbol);
-  $: capitalSupported = supportsCapitalFlow(normalizedSymbol);
-  $: volumeSupported = hasUsableVolume(normalizedSymbol);
-  $: priceDigits = priceDigitsForSymbol(normalizedSymbol);
 
   async function refreshOrderBookSnapshot() {
     if (demoMode || !analysis) return;
@@ -532,13 +581,25 @@
     return 60_000;
   }
 
-  function mergeCandlesByTime(base: Candle[], incoming: Candle[], maxLength = 370): Candle[] {
+  function mergeCandleMetadata(candle: Candle, existing: Candle): Candle {
+    const lastClose = candle.last_close ?? existing.last_close;
+    return {
+      ...candle,
+      last_close: lastClose,
+      change_rate: candle.change_rate ?? (lastClose && lastClose > 0 ? ((candle.close - lastClose) / lastClose) * 100 : null),
+      name: candle.name ?? existing.name
+    };
+  }
+
+  function mergeCandlesByTime(base: Candle[], incoming: Candle[], maxLength = 1500): Candle[] {
     const merged = new Map<number, Candle>();
     for (const candle of base) {
       if (candle.time_key > 0) merged.set(candle.time_key, candle);
     }
     for (const candle of incoming) {
-      if (candle.time_key > 0) merged.set(candle.time_key, candle);
+      if (candle.time_key <= 0) continue;
+      const existing = merged.get(candle.time_key);
+      merged.set(candle.time_key, existing ? mergeCandleMetadata(candle, existing) : candle);
     }
     return [...merged.values()].sort((left, right) => left.time_key - right.time_key).slice(-maxLength);
   }
@@ -582,10 +643,20 @@
           if (normalizedSymbol !== requestSymbol) return candles;
           const latestNetworkTime = candles.at(-1)?.time_key ?? 0;
           const newerPushed = (timeframeCandles[period] ?? []).filter((item) => item.time_key > latestNetworkTime);
-          const merged = mergeCandlesByTime(candles, newerPushed);
+          const fresh = mergeCandlesByTime(candles, newerPushed);
+          const merged = mergeCandlesByTime(timeframeCandles[period] ?? [], fresh);
           timeframeCandles = { ...timeframeCandles, [period]: merged };
           timeframeNetworkLoaded = { ...timeframeNetworkLoaded, [period]: true };
           timeframeErrors = { ...timeframeErrors, [period]: '' };
+          if ((period === '30m' || period === '60m' || period === '240m') && merged.length) {
+            const loadedEnd = merged.at(-1)?.time_key ?? 0;
+            if (loadedEnd > 0 && loadedEnd <= Date.now()) {
+              higherTimeframeRefreshState = {
+                ...higherTimeframeRefreshState,
+                [period]: { end: loadedEnd, attemptedAt: Date.now() }
+              };
+            }
+          }
           if (period === selectedTimeframe && merged.length) {
             lastAutoRefreshEnd = merged.at(-1)?.time_key ?? lastAutoRefreshEnd;
           }
@@ -619,14 +690,85 @@
     }
   }
 
+  const historyInflight = new Set<string>();
+  const historyExhausted = new Set<string>();
+  const maxHistoryDepth = 1400;
+
+  // Left-edge paging: walk the Futu 370-bar history cap backwards one page at a time.
+  // Pages merge into the SQLite cache backend-side, so re-entry is cheap; exhaustion is
+  // detected when the series head stops moving backwards (no older data available).
+  async function loadEarlierTimeframeHistory(): Promise<void> {
+    if (!analysis) return;
+    const period = selectedTimeframe;
+    if (isSubminuteTimeframe(period)) return;
+    const config = timeframeConfigs[period];
+    const existing = timeframeCandles[period] ?? [];
+    if (existing.length < 60) return;
+    const beforeTimeKey = existing[0]?.time_key ?? 0;
+    if (!beforeTimeKey) return;
+    const requestSymbol = normalizedSymbol;
+    const key = timeframeCacheKey(requestSymbol, period);
+    if (historyInflight.has(key) || historyExhausted.has(key)) return;
+    if (existing.length >= maxHistoryDepth) {
+      historyExhausted.add(key);
+      return;
+    }
+    historyInflight.add(key);
+    try {
+      const page = demoMode
+        ? createDemoHistoryPage(existing)
+        : await loadCandleHistoryPage(requestSymbol, config.ktype, beforeTimeKey);
+      if (normalizedSymbol !== requestSymbol || selectedTimeframe !== period) return;
+      const older = page.filter((item) => item.time_key > 0 && item.time_key < beforeTimeKey);
+      if (!older.length) {
+        historyExhausted.add(key);
+        return;
+      }
+      const merged = mergeCandlesByTime(timeframeCandles[period] ?? [], older);
+      if ((merged[0]?.time_key ?? 0) >= beforeTimeKey) {
+        historyExhausted.add(key);
+        return;
+      }
+      timeframeCandles = { ...timeframeCandles, [period]: merged };
+      if (merged.length >= maxHistoryDepth) historyExhausted.add(key);
+      if (period === '5m' && analysis?.symbol === requestSymbol) {
+        analysis = { ...analysis, minute_candles: merged };
+      }
+      if (period === '1D' && analysis?.symbol === requestSymbol) {
+        analysis = { ...analysis, daily_candles: merged };
+      }
+      if (period === '1M' && analysis?.symbol === requestSymbol) {
+        analysis = { ...analysis, monthly_candles: merged };
+      }
+    } catch {
+      // Paging is best-effort: a failed page simply retried on the next edge approach.
+    } finally {
+      historyInflight.delete(key);
+    }
+  }
+
+  if (import.meta.env.DEV) {
+    (window as unknown as { __hnDebug?: unknown }).__hnDebug = {
+      candleCount: (period: string) => (timeframeCandles[period as Timeframe] ?? []).length,
+      headDate: (period: string) => {
+        const head = (timeframeCandles[period as Timeframe] ?? [])[0];
+        return head ? new Date(head.time_key).toISOString() : null;
+      },
+      exhausted: () => [...historyExhausted],
+      inflight: () => [...historyInflight]
+    };
+  }
+
   function refreshSelectedTimeframe() {
     void ensureTimeframeData(selectedTimeframe, true);
+    ensureHigherTimeframeChannelData(selectedTimeframe);
     if (!isDailyPlusTimeframe(selectedTimeframe)) void refreshOrderBookSnapshot();
   }
 
   function selectTimeframe(period: Timeframe) {
     if (period === selectedTimeframe) {
       void ensureTimeframeData(period);
+      ensureHigherTimeframeChannelData(period);
       return;
     }
     selectedTimeframe = period;
@@ -637,7 +779,6 @@
     timeframeChartOverlays = { lines: [], markers: [] };
     timeframePaInputKey = '';
     overlayRequestedKey = '';
-    analysisRequestedKey = '';
     invalidatePendingTimeframeWork();
     if (demoMode) {
       const close = timeframeCandles[period]?.at(-1)?.close;
@@ -647,12 +788,141 @@
     timeframeSelectTimer = window.setTimeout(() => {
       timeframeSelectTimer = undefined;
       void ensureTimeframeData(period);
+      ensureHigherTimeframeChannelData(period);
     }, 140);
+  }
+
+  function setPaAnchorMode(mode: PaAnchorMode) {
+    if (paAnchorMode === mode) return;
+    paAnchorMode = mode;
+    writeStorage(PA_ANCHOR_STORAGE_KEY, mode);
+    overlayRequestedKey = '';
+    ensureHigherTimeframeChannelData(selectedTimeframe, mode);
   }
 
   function usesRealtimeKlinePush(period: Timeframe): boolean {
     if (!timeframeConfigs[period].pushPeriod) return false;
     return period !== '10m' && period !== '120m' && period !== '180m' && period !== '240m';
+  }
+
+  function higherTimeframesForDetail(period: Timeframe): Array<'60m' | '240m' | '1D'> {
+    if (isDailyPlusTimeframe(period)) return [];
+    const duration = timeframeConfigs[period].durationMs;
+    if (duration < 60 * 60_000) return ['60m', '240m'];
+    if (duration < 240 * 60_000) return ['240m', '1D'];
+    return ['1D'];
+  }
+
+  function requiredAnchorTimeframes(period: Timeframe, mode: PaAnchorMode = paAnchorMode): Timeframe[] {
+    const set = new Set<Timeframe>(anchorTimeframesForSelection(period, mode));
+    if (overlayToggles['5m:channel'] && mode !== 'local') {
+      for (const chTf of higherTimeframesForDetail(period)) {
+        set.add(chTf);
+      }
+    }
+    return [...set];
+  }
+
+  function completedCandlesForPeriod(items: Candle[], period: Timeframe, now: number): Candle[] {
+    if (isDailyPlusTimeframe(period)) {
+      return items.filter((item) => {
+        const date = item.date > 0 ? item.date : tradingDateKey(normalizedSymbol, item.time_key);
+        return periodCandleComplete(normalizedSymbol, period as '1D' | '1W' | '1M' | '1Q' | '1Y', date, now);
+      });
+    }
+    return completedPriceActionCandles(items, now);
+  }
+
+  function anchorDisplayLabel(period: Timeframe): string {
+    if (period === '60m') return '1H';
+    if (period === '240m') return '4H';
+    if (period === '120m') return '2H';
+    if (period === '180m') return '3H';
+    return period;
+  }
+
+  function collectAnchorSeries(
+    period: Timeframe,
+    mode: PaAnchorMode,
+    allCandles: Partial<Record<Timeframe, Candle[]>>,
+    now: number
+  ): AnchorTimeframeInput[] {
+    const targets = requiredAnchorTimeframes(period, mode);
+    return targets
+      .map((tf) => {
+        const raw = allCandles[tf] ?? (tf === '1D' ? analysis?.daily_candles ?? [] : tf === '1M' ? analysis?.monthly_candles ?? [] : []);
+        const completed = completedCandlesForPeriod(raw, tf, now);
+        return {
+          timeframe: tf,
+          label: anchorDisplayLabel(tf),
+          durationMs: timeframeConfigs[tf].durationMs,
+          candles: completed
+        };
+      })
+      .filter((item) => item.candles.length >= 12);
+  }
+
+  function collectHigherTimeframeChannels(
+    period: Timeframe,
+    mode: PaAnchorMode,
+    allCandles: Partial<Record<Timeframe, Candle[]>>,
+    now: number
+  ): HigherTimeframeChannelInput[] {
+    if (mode === 'local') return [];
+    return higherTimeframesForDetail(period)
+      .map((timeframe) => {
+        const raw = allCandles[timeframe] ?? (timeframe === '1D' ? analysis?.daily_candles ?? [] : []);
+        return {
+          timeframe,
+          durationMs: timeframeConfigs[timeframe].durationMs,
+          candles: completedCandlesForPeriod(raw, timeframe, now)
+        };
+      })
+      .filter((item) => item.candles.length >= 18);
+  }
+
+  function ensureHigherTimeframeChannelData(period: Timeframe, mode: PaAnchorMode = paAnchorMode): void {
+    if (!analysis) return;
+    for (const target of requiredAnchorTimeframes(period, mode)) {
+      if (!timeframeNetworkLoaded[target] && !timeframeLoading[target]) {
+        void ensureTimeframeData(target);
+        continue;
+      }
+      if (target === '30m' || target === '60m' || target === '240m') {
+        const latestEnd = (timeframeCandles[target] ?? []).at(-1)?.time_key ?? 0;
+        const staleCompletedEnd = latestEnd > 0
+          && nowMs > latestEnd + 5_000
+          && higherTimeframeRefreshState[target]?.end !== latestEnd;
+        if (staleCompletedEnd && !timeframeLoading[target]) {
+          higherTimeframeRefreshState = {
+            ...higherTimeframeRefreshState,
+            [target]: { end: latestEnd, attemptedAt: nowMs }
+          };
+          void ensureTimeframeData(target, true);
+        }
+      }
+    }
+  }
+
+  function maybeAutoRefreshHigherTimeframeChannels(): void {
+    if (!analysis || demoMode) return;
+    for (const target of requiredAnchorTimeframes(selectedTimeframe, paAnchorMode)) {
+      if (target !== '30m' && target !== '60m' && target !== '240m') continue;
+      const latest = (timeframeCandles[target] ?? []).at(-1);
+      if (!latest || nowMs <= latest.time_key + 5_000) continue;
+      const refreshState = higherTimeframeRefreshState[target];
+      const sessionActive = isIntradaySessionTime(nowMs, normalizedSymbol);
+      const inPostEndGrace = nowMs - latest.time_key < 10 * 60_000;
+      const retryAllowed = sessionActive || inPostEndGrace;
+      if (refreshState?.end === latest.time_key) {
+        if (!retryAllowed || nowMs - refreshState.attemptedAt < 2 * 60_000) continue;
+      }
+      higherTimeframeRefreshState = {
+        ...higherTimeframeRefreshState,
+        [target]: { end: latest.time_key, attemptedAt: nowMs }
+      };
+      void ensureTimeframeData(target, true);
+    }
   }
 
   function maybeAutoRefreshTimeframe() {
@@ -709,36 +979,68 @@
   }
 
   function syncTimeframePriceActionInput(items: Candle[], period: Timeframe, now: number) {
-    let completed: Candle[];
-    if (isDailyPlusTimeframe(period)) {
-      completed = items.filter((item) => {
-        const date = item.date > 0 ? item.date : tradingDateKey(normalizedSymbol, item.time_key);
-        return periodCandleComplete(normalizedSymbol, period as '1D' | '1W' | '1M' | '1Q' | '1Y', date, now);
-      });
-    } else {
-      completed = completedPriceActionCandles(items, now);
-    }
+    const completed = completedCandlesForPeriod(items, period, now);
     const key = `${normalizedSymbol}|${period}|${candleFingerprint(completed)}`;
     if (key === timeframePaInputKey) return;
     timeframePaInputKey = key;
     timeframePaInput = completed;
   }
 
-  function scheduleTimeframeOverlayCalculation(items: Candle[], enabled: Record<string, boolean>, paItems: Candle[], period: Timeframe) {
+  function scheduleTimeframeOverlayCalculation(
+    items: Candle[],
+    enabled: Record<string, boolean>,
+    paItems: Candle[],
+    period: Timeframe,
+    mode: PaAnchorMode,
+    allCandles: Partial<Record<Timeframe, Candle[]>>,
+    digits: number,
+    volSupported: boolean,
+    now: number
+  ) {
     if (!items.length) {
       timeframeChartOverlays = { lines: [], markers: [] };
+      timeframeAnalysis = null;
       timeframeOverlayPending = false;
+      timeframeAnalysisPending = false;
       overlayRequestedKey = '';
       return;
     }
-    const key = `${normalizedSymbol}|${period}|${candleFingerprint(items)}|${candleFingerprint(paItems)}|${JSON.stringify(enabled)}`;
+    const anchorSeries = collectAnchorSeries(period, mode, allCandles, now);
+    const higherTimeframeChannels = collectHigherTimeframeChannels(period, mode, allCandles, now);
+    const dailyRef = completedCandlesForPeriod(
+      allCandles['1D'] ?? analysis?.daily_candles ?? [],
+      '1D',
+      now
+    );
+    const anchorKey = anchorSeries
+      .map((item) => `${item.timeframe}:${candleFingerprint(item.candles)}`)
+      .join('|');
+    const channelKey = higherTimeframeChannels
+      .map((item) => `${item.timeframe}:${candleFingerprint(item.candles)}`)
+      .join('|');
+    const key = `${normalizedSymbol}|${period}|${mode}|${digits}|${volSupported ? 1 : 0}|${candleFingerprint(items)}|${candleFingerprint(paItems)}|${anchorKey}|${channelKey}|${candleFingerprint(dailyRef)}|${JSON.stringify(enabled)}`;
     if (key === overlayRequestedKey) return;
     overlayRequestedKey = key;
     overlayRequestId += 1;
-    lastOverlayTask = { candles: items, enabled, paItems, period };
+    lastOverlayTask = {
+      candles: items,
+      enabled,
+      paItems,
+      period,
+      options: {
+        anchorMode: mode,
+        anchorSeries,
+        higherTimeframeChannels,
+        dailyCandles: dailyRef,
+        symbol: normalizedSymbol,
+        priceDigits: digits,
+        volumeSupported: volSupported
+      }
+    };
     timeframeOverlayPending = true;
+    timeframeAnalysisPending = true;
     if (overlayThrottleTimer !== undefined) return;
-    overlayThrottleTimer = window.setTimeout(dispatchOverlayTask, isSubminuteTimeframe(period) ? 220 : 120);
+    overlayThrottleTimer = window.setTimeout(dispatchOverlayTask, isSubminuteTimeframe(period) ? 200 : 100);
   }
 
   function dispatchOverlayTask() {
@@ -746,6 +1048,7 @@
     const task = lastOverlayTask;
     if (!task) {
       timeframeOverlayPending = false;
+      timeframeAnalysisPending = false;
       return;
     }
     const requestId = overlayRequestId;
@@ -755,71 +1058,72 @@
         candles: task.candles,
         enabled: task.enabled,
         priceActionCandles: task.paItems,
-        timeframe: task.period
+        timeframe: task.period,
+        options: task.options
       });
       return;
     }
-    timeframeChartOverlays = buildTimeframeOverlays(task.candles, task.enabled, task.paItems, task.period);
+    const evaluation = evaluateMultiTimeframePriceAction(
+      task.candles,
+      task.enabled,
+      task.paItems,
+      task.period,
+      task.options
+    );
+    timeframeChartOverlays = evaluation.overlays;
+    timeframeAnalysis = evaluation.analysis;
     timeframeOverlayPending = false;
+    timeframeAnalysisPending = false;
   }
 
-  function handlePaWorkerMessage(event: MessageEvent<{ id: number; result?: ChartOverlayBundle; error?: string }>) {
+  function handlePaWorkerMessage(
+    event: MessageEvent<{ id: number; result?: ChartOverlayBundle; analysis?: IntradayAnalysis; error?: string }>
+  ) {
     const response = event.data;
     if (response.id !== overlayRequestId) return;
-    timeframeChartOverlays = response.result ?? { lines: [], markers: [] };
+    if (response.error && lastOverlayTask) {
+      const evaluation = evaluateMultiTimeframePriceAction(
+        lastOverlayTask.candles,
+        lastOverlayTask.enabled,
+        lastOverlayTask.paItems,
+        lastOverlayTask.period,
+        lastOverlayTask.options
+      );
+      timeframeChartOverlays = evaluation.overlays;
+      timeframeAnalysis = evaluation.analysis;
+    } else {
+      timeframeChartOverlays = response.result ?? { lines: [], markers: [] };
+      if (response.analysis) timeframeAnalysis = response.analysis;
+    }
     timeframeOverlayPending = false;
+    timeframeAnalysisPending = false;
   }
 
-  function scheduleSelectedTimeframeAnalysis(items: Candle[], period: Timeframe) {
-    if (!analysis) return;
-    if (!items.length) {
-      timeframeAnalysis = null;
-      timeframeAnalysisPending = false;
-      analysisRequestedKey = '';
-      return;
-    }
-    const key = `${normalizedSymbol}|${period}|${candleFingerprint(items)}`;
-    if (key === analysisRequestedKey) return;
-    analysisRequestedKey = key;
-    analysisRequestId += 1;
-    latestAnalysisTask = { items, period };
-    timeframeAnalysisPending = true;
-    if (analysisDebounceTimer !== undefined) return;
-    analysisDebounceTimer = window.setTimeout(dispatchTimeframeAnalysis, 240);
-  }
-
-  function dispatchTimeframeAnalysis() {
-    analysisDebounceTimer = undefined;
-    const task = latestAnalysisTask;
-    if (!task) {
-      timeframeAnalysisPending = false;
-      return;
-    }
-    const requestId = analysisRequestId;
-    void (async () => {
-      try {
-        const result = await analyzeTimeframeCandles(task.items, task.period);
-        if (requestId !== analysisRequestId) return;
-        timeframeAnalysis = result;
-      } catch {
-        if (requestId !== analysisRequestId) return;
-        timeframeAnalysis = task.period === '5m' ? analysis?.intraday ?? null : null;
-      } finally {
-        if (requestId === analysisRequestId) timeframeAnalysisPending = false;
-      }
-    })();
-  }
-
-  function sessionOpenStats(items: Candle[]): { close: number; open: number; pct: number } | null {
+  function sessionOpenStats(items: Candle[]): {
+    close: number;
+    open: number;
+    previousClose: number | null;
+    openPct: number;
+    previousClosePct: number | null;
+  } | null {
     const latest = items.at(-1);
     if (!latest) return null;
     const dateKey = candleDateKey(latest);
-    const first = items.find((item) => candleDateKey(item) === dateKey);
+    const firstIndex = items.findIndex((item) => candleDateKey(item) === dateKey);
+    const first = firstIndex >= 0 ? items[firstIndex] : undefined;
     if (!first || !(first.open > 0)) return null;
+    const prior = firstIndex > 0 ? items[firstIndex - 1] : undefined;
+    const previousClose = first.last_close && first.last_close > 0
+      ? first.last_close
+      : prior && prior.close > 0
+        ? prior.close
+        : null;
     return {
       close: latest.close,
       open: first.open,
-      pct: ((latest.close - first.open) / first.open) * 100
+      previousClose,
+      openPct: ((latest.close - first.open) / first.open) * 100,
+      previousClosePct: previousClose !== null ? ((latest.close - previousClose) / previousClose) * 100 : null
     };
   }
 
@@ -1041,8 +1345,12 @@
       };
       if (!candle.time_key || !candle.close) continue;
       const index = next.findIndex((x) => x.time_key === candle.time_key);
-      if (index >= 0) next[index] = candle;
-      else next.push(candle);
+      if (index >= 0) {
+        const existing = next[index]!;
+        next[index] = mergeCandleMetadata(candle, existing);
+      } else {
+        next.push(candle);
+      }
     }
     next.sort((a, b) => a.time_key - b.time_key);
     const trimmed = next.slice(-370);
@@ -1059,6 +1367,9 @@
 
   function toggleOverlay(key: string) {
     overlayToggles = { ...overlayToggles, [key]: !overlayToggles[key] };
+    if ((key === '5m:channel' || key === '5m:fibonacci' || key === '5m:range') && overlayToggles[key]) {
+      ensureHigherTimeframeChannelData(selectedTimeframe);
+    }
   }
 
   function displayPrice(value: number | null | undefined): string {
@@ -1270,6 +1581,7 @@
           showPreviousCloseLine={activeTimeframeConfig.subdaily && (overlayToggles['5m:prev-close'] ?? false)}
           secondsVisible={isSubminuteTimeframe(selectedTimeframe)}
           viewScaleKey={`${analysis.symbol}-${selectedTimeframe}`}
+          onNearLeftEdge={() => void loadEarlierTimeframeHistory()}
         />
         {#if activeTimeframeConfig.subdaily}
           {#if !orderBookSupported}
@@ -1290,48 +1602,94 @@
       <aside class="panel analysis-panel">
         <div class="panel-header compact">
           <h3>{activeTimeframeConfig.label}价格行为</h3>
-          <span class="confidence">{timeframeAnalysisPending ? '异步分析中' : `置信度 ${timeframeAnalysis?.confidence ?? '--'}`}</span>
+          <span class="confidence">{timeframeOverlayPending || timeframeAnalysisPending ? '异步分析中' : `置信度 ${timeframeAnalysis?.confidence ?? '--'}`}</span>
         </div>
         {#if timeframeAnalysis}
-          <div class="metric-grid">
-            <div><span>结构</span><strong>{timeframeAnalysis.structure}</strong></div>
-            <div>
-              <span>收盘 / 较开盘</span>
+          <div class="pa-mtf-summary">
+            <div class="pa-mtf-row">
+              <span>高周期背景</span>
               <strong>
-                {displayPrice(activeSessionStats?.close ?? timeframeAnalysis.close)}
-                {#if activeSessionStats && activeTimeframeConfig.subdaily}
-                  <em class={signedClass(activeSessionStats.pct)}> / {activeSessionStats.pct >= 0 ? '+' : ''}{activeSessionStats.pct.toFixed(2)}%</em>
+                {timeframeAnalysis.htf_context ?? '当前周期独立评估'}
+                {#if timeframeAnalysis.alignment === 'aligned'}
+                  <em class="pa-align-badge aligned">大小周期共振</em>
+                {:else if timeframeAnalysis.alignment === 'counter'}
+                  <em class="pa-align-badge counter">大小周期冲突</em>
                 {/if}
               </strong>
             </div>
-            {#if activeTimeframeConfig.subdaily}
-              {#if volumeSupported}
-                <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:vwap']} on:click={() => toggleOverlay('5m:vwap')}>
-                  <span>VWAP · 点击画线</span><strong>{displayPrice(timeframeAnalysis.vwap)}</strong>
-                </button>
-                <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:vwap']} on:click={() => toggleOverlay('5m:vwap')}>
-                  <span>偏离 VWAP · 点击画线</span><strong class={signedClass(timeframeAnalysis.vwap_distance_pct)}>{formatPercent(timeframeAnalysis.vwap_distance_pct)}</strong>
-                </button>
-              {:else}
-                <div><span>VWAP / 量能</span><strong>不适用</strong></div>
-              {/if}
+            {#if timeframeAnalysis.key_location}
+              <div class="pa-mtf-row">
+                <span>关键位置</span>
+                <strong>{timeframeAnalysis.key_location}</strong>
+              </div>
             {/if}
+            {#if timeframeAnalysis.ltf_trigger}
+              <div class="pa-mtf-row">
+                <span>本级执行</span>
+                <strong>{timeframeAnalysis.ltf_trigger}</strong>
+              </div>
+            {/if}
+          </div>
+          <div class="metric-grid">
+            <div><span>本级结构</span><strong>{timeframeAnalysis.structure}</strong></div>
+            <div>
+              <span>收盘 / 较开盘 / 较昨收</span>
+              <strong class="session-price-metric">
+                <span>{displayPrice(activeSessionStats?.close ?? timeframeAnalysis.close)}</span>
+                {#if activeSessionStats && activeTimeframeConfig.subdaily}
+                  <em class={signedClass(activeSessionStats.openPct)}>开 {activeSessionStats.openPct >= 0 ? '+' : ''}{activeSessionStats.openPct.toFixed(2)}%</em>
+                  {#if activeSessionStats.previousClosePct !== null}
+                    <em class={signedClass(activeSessionStats.previousClosePct)}>昨 {activeSessionStats.previousClosePct >= 0 ? '+' : ''}{activeSessionStats.previousClosePct.toFixed(2)}%</em>
+                  {/if}
+                {/if}
+              </strong>
+            </div>
+            {#if vwapSupportedForSelected}
+              <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:vwap']} on:click={() => toggleOverlay('5m:vwap')}>
+                <span>日内 VWAP · 点击画线</span><strong>{displayPrice(timeframeAnalysis.vwap)}</strong>
+              </button>
+              <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:vwap']} on:click={() => toggleOverlay('5m:vwap')}>
+                <span>偏离 VWAP · 点击画线</span><strong class={signedClass(timeframeAnalysis.vwap_distance_pct)}>{formatPercent(timeframeAnalysis.vwap_distance_pct)}</strong>
+              </button>
+            {:else if activeTimeframeConfig.subdaily && !volumeSupported}
+              <div><span>VWAP / 量能</span><strong>不适用</strong></div>
+            {/if}
+            <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:fibonacci']} on:click={() => toggleOverlay('5m:fibonacci')}>
+              <span>Fib 波段 · 点击画线</span><strong>{timeframeAnalysis.active_fib_summary ?? '无显著波段'}</strong>
+            </button>
             <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:ma']} on:click={() => toggleOverlay('5m:ma')}>
-              <span>MA9 / MA21 · 点击画线</span><strong>{displayPrice(timeframeAnalysis.ma_fast)} / {displayPrice(timeframeAnalysis.ma_slow)}</strong>
+              <span>EMA20 / EMA50 · 点击画线</span><strong>{displayPrice(timeframeAnalysis.ma_fast)} / {displayPrice(timeframeAnalysis.ma_slow)}</strong>
             </button>
             {#if volumeSupported}
               <div><span>量能比</span><strong>{timeframeAnalysis.volume_ratio?.toFixed(2) ?? '--'}x</strong></div>
             {/if}
-            <div><span>RSI14</span><strong>{timeframeAnalysis.rsi14?.toFixed(1) ?? '--'}</strong></div>
+            <div>
+              <span>RSI14 / ATR</span>
+              <strong>{timeframeAnalysis.rsi14?.toFixed(1) ?? '--'}{timeframeAnalysis.atr_pct ? ` · ${timeframeAnalysis.atr_pct.toFixed(2)}%` : ''}</strong>
+            </div>
             <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:range']} on:click={() => toggleOverlay('5m:range')}>
-              <span>20根高低点 · 点击画线</span><strong>{timeframeAnalysis.breakout ? '突破' : timeframeAnalysis.breakdown ? '跌破' : '无'}</strong>
+              <span>关键高低点 · 点击画线</span>
+              <strong>{timeframeAnalysis.key_level_status ?? (timeframeAnalysis.breakout ? '突破' : timeframeAnalysis.breakdown ? '跌破' : '区间内')}</strong>
             </button>
           </div>
         {:else}
           <div class="empty-state pa-loading">
-            {activeTimeframeCandles.length ? '正在异步计算当前周期 PA 结构…' : '等待当前周期 K 线数据…'}
+            {activeTimeframeCandles.length ? '正在异步计算多周期 PA 结构…' : '等待当前周期 K 线数据…'}
           </div>
         {/if}
+        <div class="overlay-control-row">
+          <span>结构源</span>
+          {#each paAnchorOptions as option}
+            <button
+              type="button"
+              class:active={paAnchorMode === option.value}
+              title={option.hint}
+              on:click={() => setPaAnchorMode(option.value)}
+            >
+              {option.label}
+            </button>
+          {/each}
+        </div>
         <div class="overlay-control-row">
           <span>自动标记</span>
           <button type="button" class:active={overlayToggles['5m:triangle']} on:click={() => toggleOverlay('5m:triangle')}>三角</button>

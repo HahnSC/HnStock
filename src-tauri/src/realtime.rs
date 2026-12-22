@@ -527,7 +527,21 @@ fn merge_live_candles(target: &mut Vec<Candle>, incoming: Vec<Candle>, max_len: 
             continue;
         }
         match target.binary_search_by_key(&candle.time_key, |x| x.time_key) {
-            Ok(index) => target[index] = candle,
+            Ok(index) => {
+                let existing = &target[index];
+                let last_close = candle.last_close.or(existing.last_close);
+                let name = candle.name.clone().or_else(|| existing.name.clone());
+                let mut merged = candle;
+                merged.last_close = last_close;
+                merged.change_rate = merged.change_rate.or_else(|| {
+                    merged
+                        .last_close
+                        .filter(|previous| *previous > 0.0)
+                        .map(|previous| (merged.close / previous - 1.0) * 100.0)
+                });
+                merged.name = name;
+                target[index] = merged;
+            }
             Err(index) => target.insert(index, candle),
         }
     }
@@ -616,6 +630,20 @@ mod tests {
             vec![2, 3, 4]
         );
         assert_eq!(target[1].close, 3.3);
+    }
+
+    #[test]
+    fn live_candle_updates_preserve_previous_close_metadata() {
+        let mut initial = candle(1, 1.0);
+        initial.last_close = Some(0.98);
+        initial.change_rate = Some(2.04);
+        initial.name = Some("测试".to_string());
+        let mut target = vec![initial];
+        merge_live_candles(&mut target, vec![candle(1, 1.1)], 10);
+        assert_eq!(target[0].close, 1.1);
+        assert_eq!(target[0].last_close, Some(0.98));
+        assert!((target[0].change_rate.unwrap() - 12.244_897_959_183_675).abs() < 1e-9);
+        assert_eq!(target[0].name.as_deref(), Some("测试"));
     }
 
     #[test]
