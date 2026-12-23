@@ -1,6 +1,6 @@
 [package]
 name = "hnstockview"
-version = "0.1.9"
+version = "0.1.10"
 description = "Lightweight multi-timeframe stock behavior viewer"
 authors = ["HnStockView"]
 edition = "2021"

@@ -31,6 +31,13 @@ export interface OrderBookLevel {
   order_count: number | null;
 }
 
+export interface RtTick {
+  price: number;
+  time_ms: number;
+  volume: number;
+  sequence: number;
+}
+
 export interface OrderBookSnapshot {
   time_ms: number;
   bids: OrderBookLevel[];

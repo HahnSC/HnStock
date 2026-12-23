@@ -448,6 +448,38 @@ h4 {
   margin-top: 12px;
 }
 
+.longterm-view-tools {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.longterm-view-switch {
+  display: inline-flex;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.longterm-view-switch button {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: #9aa7b2;
+  font-size: 12px;
+  padding: 4px 12px;
+  cursor: pointer;
+}
+
+.longterm-view-switch button + button {
+  border-left: 1px solid rgba(148, 163, 184, 0.24);
+}
+
+.longterm-view-switch button.active {
+  background: rgba(56, 189, 248, 0.18);
+  color: #7dd3fc;
+}
+
 .monthly-grid {
   margin-top: 16px;
 }
@@ -1311,6 +1343,46 @@ ul.risk {
 
 .overlay-pending {
   margin-top: 8px;
+}
+
+.overlay-pending-hidden {
+  visibility: hidden;
+}
+
+.pa-dynamic-zone {
+  display: flex;
+  gap: 18px;
+  height: 150px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(148, 163, 184, 0.12);
+}
+
+.pa-dynamic-col {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
+  padding-right: 6px;
+}
+
+.pa-dynamic-col h4 {
+  position: sticky;
+  top: 0;
+  background: rgb(17, 24, 33);
+  padding: 2px 0 4px;
+  margin: 0;
+  z-index: 1;
+}
+
+.pa-dynamic-col ul {
+  margin-top: 2px;
+}
+
+.pa-dynamic-col li {
+  font-size: 12px;
 }
 
 .inline-warning {
