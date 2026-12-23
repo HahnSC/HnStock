@@ -16,8 +16,9 @@ use auth::{now_ms, AuthManager};
 use futu::{normalize_symbol, parse_candles, FutuClient};
 use models::{json_f64, json_i64};
 use models::{
-    AnalysisPayload, AuthStatus, Candle, OrderBookLevel, OrderBookSnapshot, SectorFlowDetail,
-    SectorFlowResponse, SectorFlowSeriesLine, SectorFlowSeriesPoint, SectorFlowSeriesResponse,
+    AnalysisPayload, AuthStatus, Candle, OrderBookLevel, OrderBookSnapshot, RtTick,
+    SectorFlowDetail, SectorFlowResponse, SectorFlowSeriesLine, SectorFlowSeriesPoint,
+    SectorFlowSeriesResponse,
 };
 use quant::analyze_quant_for_symbol;
 use realtime::RealtimeManager;
@@ -192,6 +193,43 @@ async fn load_order_book(
         .map_err(error_string)?;
     parse_order_book_snapshot(&value)
         .ok_or_else(|| "富途盘口快照返回空数据或格式不兼容".to_string())
+}
+
+#[tauri::command]
+async fn load_rt_ticks(
+    input_symbol: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<RtTick>, String> {
+    let symbol = normalize_symbol(&input_symbol);
+    let value = state
+        .futu
+        .rt_ticker(&symbol, 10)
+        .await
+        .map_err(error_string)?;
+    let items = value
+        .get("data")
+        .and_then(|data| data.get("ticker_list"))
+        .and_then(|list| list.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut ticks = items
+        .iter()
+        .filter_map(|item| {
+            let price = json_f64(item, "price")?;
+            let time_ms = json_i64(item, "time")?;
+            if price <= 0.0 || time_ms <= 0 {
+                return None;
+            }
+            Some(RtTick {
+                price,
+                time_ms,
+                volume: json_f64(item, "volume").unwrap_or(0.0),
+                sequence: json_i64(item, "sequence").unwrap_or(0),
+            })
+        })
+        .collect::<Vec<_>>();
+    ticks.sort_by_key(|tick| tick.time_ms);
+    Ok(ticks)
 }
 
 fn parse_order_book_snapshot(value: &serde_json::Value) -> Option<OrderBookSnapshot> {
@@ -672,6 +710,7 @@ fn main() {
             load_sector_flow_detail,
             load_sector_flow_series,
             load_order_book,
+            load_rt_ticks,
             load_intraday_candles,
             load_cached_kline_candles,
             load_candle_history_page,

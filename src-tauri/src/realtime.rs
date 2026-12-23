@@ -183,6 +183,7 @@ async fn run_connection(
         last_intraday_emit: Instant::now() - Duration::from_secs(5),
     };
     let mut flush_ticks = interval(Duration::from_millis(900));
+    let mut resubscribe = ResubscribeState::default();
     let mut refresh = interval_at(
         Instant::now() + Duration::from_secs(300),
         Duration::from_secs(300),
@@ -204,6 +205,16 @@ async fn run_connection(
                 return Ok("停止信号关闭".to_string());
             }
             _ = flush_ticks.tick() => {
+                if let Some(due) = resubscribe.due_at {
+                    if Instant::now() >= due {
+                        resubscribe.due_at = None;
+                        let message = subscription_message("subscribe", &format!("sub-retry-{}", now_ms()), symbol);
+                        if let Err(error) = send_json(&mut ws, &message).await {
+                            return Err(anyhow!("重发订阅失败：{}", error));
+                        }
+                        emit_event(app, "status", symbol, "订阅失败后自动重试中", None, None);
+                    }
+                }
                 if !push_state.pending_ticks.is_empty() {
                     if let Err(error) = store.insert_ticks_json(symbol, &push_state.pending_ticks) {
                         emit_event(app, "error", symbol, &format!("逐笔写入 SQLite 失败：{}", error), None, None);
@@ -240,23 +251,25 @@ async fn run_connection(
                 match message {
                     Message::Text(text) => {
                         let value: Value = serde_json::from_str(text.as_ref()).unwrap_or_else(|_| json!({"type":"UNPARSED","raw":text.to_string()}));
-                        handle_push_value(
+                        let flags = handle_push_value(
                             app,
                             store,
                             symbol,
                             value,
                             &mut push_state,
                         );
+                        note_push_flags(flags, &mut resubscribe);
                     }
                     Message::Binary(bytes) => {
                         if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
-                            handle_push_value(
+                            let flags = handle_push_value(
                                 app,
                                 store,
                                 symbol,
                                 value,
                                 &mut push_state,
                             );
+                            note_push_flags(flags, &mut resubscribe);
                         }
                     }
                     Message::Close(frame) => return Err(anyhow!("WebSocket Close：{:?}", frame)),
@@ -264,6 +277,24 @@ async fn run_connection(
                 }
             }
         }
+    }
+}
+
+#[derive(Default)]
+struct ResubscribeState {
+    failures: u32,
+    due_at: Option<Instant>,
+}
+
+fn note_push_flags(flags: PushFlags, state: &mut ResubscribeState) {
+    if flags.data {
+        state.failures = 0;
+        state.due_at = None;
+    }
+    if flags.control_failure {
+        state.failures = state.failures.saturating_add(1);
+        let backoff_secs = (15_u64 << state.failures.min(4).saturating_sub(1)).min(300);
+        state.due_at = Some(Instant::now() + Duration::from_secs(backoff_secs));
     }
 }
 
@@ -275,16 +306,24 @@ struct PushState {
     last_intraday_emit: Instant,
 }
 
+#[derive(Default)]
+struct PushFlags {
+    data: bool,
+    control_failure: bool,
+}
+
 fn handle_push_value(
     app: &AppHandle,
     store: &Arc<Store>,
     symbol: &str,
     value: Value,
     state: &mut PushState,
-) {
+) -> PushFlags {
+    let mut flags = PushFlags::default();
     let message_type = value.get("type").and_then(|x| x.as_str()).unwrap_or("");
     match message_type {
         "TICKER" => {
+            flags.data = true;
             if let Some(tickers) = value
                 .pointer("/data/ticker_list")
                 .and_then(|x| x.as_array())
@@ -303,6 +342,7 @@ fn handle_push_value(
             }
         }
         "KLINE" => {
+            flags.data = true;
             if let Some(items) = value
                 .pointer("/data/kl_list")
                 .or_else(|| value.pointer("/data/kline_list"))
@@ -343,14 +383,21 @@ fn handle_push_value(
                 );
             }
         }
-        "QUOTE" => emit_event(app, "quote", symbol, "基础报价更新", None, Some(value)),
-        "ORDER_BOOK" => emit_event(app, "orderbook", symbol, "盘口更新", None, Some(value)),
+        "QUOTE" => {
+            flags.data = true;
+            emit_event(app, "quote", symbol, "基础报价更新", None, Some(value));
+        }
+        "ORDER_BOOK" => {
+            flags.data = true;
+            emit_event(app, "orderbook", symbol, "盘口更新", None, Some(value));
+        }
         "MARKET_STATE" | "BROKER_QUEUE" => {}
         _ => {
             if value.get("session_id").is_some() {
                 emit_event(app, "status", symbol, "WebSocket 会话刷新成功", None, None);
             } else if let Some(ret_code) = value.get("ret_code").and_then(|x| x.as_i64()) {
                 if ret_code != 0 {
+                    flags.control_failure = true;
                     let message = value
                         .get("ret_msg")
                         .or_else(|| value.pointer("/error/message"))
@@ -377,6 +424,7 @@ fn handle_push_value(
             }
         }
     }
+    flags
 }
 
 const REALTIME_KLINE_PERIODS: &[&str] = &[

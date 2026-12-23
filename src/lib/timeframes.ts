@@ -76,5 +76,7 @@ export function isDailyPlusTimeframe(period: Timeframe): boolean {
 export function minAutoRefreshMs(period: Timeframe): number {
   const duration = timeframeConfigs[period].durationMs;
   if (!isSubminuteTimeframe(period)) return duration;
-  return Math.max(duration, 10_000);
+  // Second-level periods are REST-only: refresh well inside one bar so the chart and
+  // the price-action panel track the forming bar instead of updating once per bar.
+  return Math.max(duration, 3_000);
 }

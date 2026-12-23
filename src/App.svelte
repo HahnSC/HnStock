@@ -13,6 +13,7 @@
     loadSectorFlowDetail as fetchSectorFlowDetail,
     loadSectorFlows as fetchSectorFlows,
     loadSectorFlowSeries as fetchSectorFlowSeries,
+    fetchRtTicks,
     loadOrderBook as fetchOrderBook,
     loadSymbolAnalysis,
     normalizeSecuritySymbol,
@@ -43,6 +44,7 @@
   const SYMBOL_STORAGE_KEY = 'hnstockview.symbol';
   const TIMEFRAME_STORAGE_KEY = 'hnstockview.timeframe';
   const PA_ANCHOR_STORAGE_KEY = 'hnstockview.paAnchorMode';
+  const LONGTERM_VIEW_STORAGE_KEY = 'hnstockview.longTermChartView';
 
   const paAnchorOptions: Array<{ value: PaAnchorMode; label: string; hint: string }> = [
     { value: 'auto', label: '自动高周期', hint: '按当前周期自动匹配更高级别波段（如 1m→1H/4H/30m）计算 Fib、关键位与趋势偏置' },
@@ -76,6 +78,7 @@
   const initialTimeframe: Timeframe = isTimeframe(storedTimeframe) ? storedTimeframe : '5m';
   const storedPaAnchor = readStorage(PA_ANCHOR_STORAGE_KEY);
   let paAnchorMode: PaAnchorMode = isPaAnchorMode(storedPaAnchor) ? storedPaAnchor : 'auto';
+  let longTermChartView: 'daily' | 'monthly' = readStorage(LONGTERM_VIEW_STORAGE_KEY) === 'monthly' ? 'monthly' : 'daily';
   let vwapSupportedForSelected = true;
   let symbol = readStorage(SYMBOL_STORAGE_KEY) || '588170';
   let normalizedSymbol = symbol.trim().toUpperCase();
@@ -91,6 +94,16 @@
   let events: RealtimeEvent[] = [];
   let liveOrderflow: OrderflowSnapshot | null = null;
   let liveOrderBook: OrderBookSnapshot | null = null;
+  let liveQuotePrice: number | null = null;
+  // Push-arrival evidence per period/channel: subscriptions can be accepted while the
+  // market's pushes are actually permission-denied (confirmed live for A-shares), so
+  // refresh decisions must key off observed pushes rather than the connection state.
+  let lastKlinePushAt: Partial<Record<Timeframe, number>> = {};
+  let lastOrderBookPushAt = 0;
+  let lastQuotePushAt = 0;
+  let lastTickerPollAt = 0;
+  let lastTickSequence = 0;
+  let tickerPollInflight = false;
   let orderBookError = '';
   let unlistenRealtime: (() => void) | undefined;
   let demoMode = false;
@@ -236,6 +249,8 @@
       nowMs = Date.now();
       maybeAutoRefreshTimeframe();
       maybeAutoRefreshHigherTimeframeChannels();
+      maybeAutoRefreshOrderBook();
+      maybeAutoRefreshLiveTicker();
     }, 1_000);
   });
 
@@ -320,6 +335,11 @@
     timeframeOverlayPending = false;
     timeframeChartOverlays = { lines: [], markers: [] };
     overlayRequestedKey = '';
+    liveQuotePrice = null;
+    lastKlinePushAt = {};
+    lastOrderBookPushAt = 0;
+    lastQuotePushAt = 0;
+    lastTickSequence = 0;
     invalidatePendingTimeframeWork();
     higherTimeframeRefreshState = {};
     lastAutoRefreshEnd = 0;
@@ -539,6 +559,114 @@
         analysis.monthly.resistance
       )
     : { lines: [], markers: [] };
+
+  let orderBookRestAttemptAt = 0;
+  let orderBookRestInflight = false;
+  function maybeAutoRefreshOrderBook() {
+    if (demoMode || !analysis || document.hidden || orderBookRestInflight) return;
+    if (!activeTimeframeConfig.subdaily || !supportsOrderBook(normalizedSymbol)) return;
+    if (!isIntradaySessionTime(nowMs, normalizedSymbol)) return;
+    if (nowMs - lastOrderBookPushAt < 8_000) return;
+    if (nowMs - orderBookRestAttemptAt < 4_000) return;
+    orderBookRestAttemptAt = nowMs;
+    orderBookRestInflight = true;
+    void refreshOrderBookSnapshot().finally(() => {
+      orderBookRestInflight = false;
+    });
+  }
+
+  // REST cur-kline only returns completed bars (live-verified), so when realtime
+  // pushes are permission-denied the forming bar never appears. Poll rt-ticker
+  // (realtime even on delayed-quote accounts) to synthesize the forming bar and
+  // drive the live price readouts; server truth overwrites the synthesis on the
+  // next REST merge.
+  function maybeAutoRefreshLiveTicker() {
+    if (demoMode || !analysis || document.hidden || tickerPollInflight) return;
+    if (!activeTimeframeConfig.subdaily) return;
+    if (!isIntradaySessionTime(nowMs, normalizedSymbol)) return;
+    // Channel permissions can be granular or intermittent: when KLINE pushes for the
+    // active period are already delivering forming bars, tick synthesis would
+    // double-count volume on top of them, so stand down entirely.
+    const lastKline = lastKlinePushAt[selectedTimeframe] ?? 0;
+    const klineWindow = Math.max(activeTimeframeConfig.durationMs * 2.5, 90_000);
+    if (nowMs - lastKline < klineWindow) return;
+    if (nowMs - lastTickerPollAt < 3_000) return;
+    lastTickerPollAt = nowMs;
+    tickerPollInflight = true;
+    const requestSymbol = normalizedSymbol;
+    fetchRtTicks(requestSymbol)
+      .then((ticks) => {
+        if (requestSymbol !== normalizedSymbol) return;
+        applyLiveTicks(ticks ?? []);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        tickerPollInflight = false;
+      });
+  }
+
+  function applyLiveTicks(ticks: import('./lib/types').RtTick[]) {
+    if (!ticks.length) return;
+    const fresh = ticks.filter((tick) => tick.time_ms > 0 && nowMs - tick.time_ms < 120_000);
+    if (!fresh.length) return;
+    const latest = fresh.at(-1);
+    if (latest) liveQuotePrice = latest.price;
+    const period = selectedTimeframe;
+    const config = timeframeConfigs[period];
+    // Epoch-grid alignment is exact for A-share/FX bars up to 30m; longer minute
+    // periods have lunch-shifted grids, so their forming bars are left to REST.
+    if (!config.subdaily || config.durationMs > 30 * 60_000) return;
+    const series = timeframeCandles[period];
+    if (!series?.length) return;
+    const duration = config.durationMs;
+    let next = series.slice();
+    let mutated = false;
+    for (const tick of fresh) {
+      if (tick.sequence !== 0 && tick.sequence <= lastTickSequence) continue;
+      const barEnd = Math.floor(tick.time_ms / duration) * duration + duration;
+      // Only touch bars still forming (end-time convention): completed bars already
+      // carry server-truth OHLCV and must not be inflated by late-arriving ticks.
+      if (barEnd <= tick.time_ms || barEnd <= nowMs) continue;
+      const last = next.at(-1);
+      if (!last) break;
+      if (last.time_key === barEnd) {
+        const updated = {
+          ...last,
+          high: Math.max(last.high, tick.price),
+          low: Math.min(last.low, tick.price),
+          close: tick.price,
+          volume: last.volume + Math.max(tick.volume, 0)
+        };
+        next = [...next.slice(0, -1), updated];
+        mutated = true;
+        // Append only when contiguous within one missing bar: wider gaps mean lunch /
+        // overnight boundaries or a stale series, which REST truth must fill first.
+      } else if (last.time_key < barEnd && barEnd - last.time_key <= 2 * duration) {
+        next = [
+          ...next,
+          {
+            time_key: barEnd,
+            date: last.date,
+            open: tick.price,
+            high: tick.price,
+            low: tick.price,
+            close: tick.price,
+            volume: Math.max(tick.volume, 0),
+            turnover: 0,
+            change_rate: last.change_rate ?? null,
+            last_close: last.last_close ?? null,
+            name: last.name ?? null
+          }
+        ].slice(-1500);
+        mutated = true;
+      }
+    }
+    const maxSeq = Math.max(...fresh.map((tick) => tick.sequence), lastTickSequence);
+    if (maxSeq > 0) lastTickSequence = maxSeq;
+    if (mutated) {
+      timeframeCandles = { ...timeframeCandles, [period]: next };
+    }
+  }
 
   async function refreshOrderBookSnapshot() {
     if (demoMode || !analysis) return;
@@ -792,6 +920,12 @@
     }, 140);
   }
 
+  function setLongTermChartView(view: 'daily' | 'monthly') {
+    if (longTermChartView === view) return;
+    longTermChartView = view;
+    writeStorage(LONGTERM_VIEW_STORAGE_KEY, view);
+  }
+
   function setPaAnchorMode(mode: PaAnchorMode) {
     if (paAnchorMode === mode) return;
     paAnchorMode = mode;
@@ -935,36 +1069,35 @@
       return;
     }
     const end = latest.time_key;
-    if (realtimeRunning && !isSubminuteTimeframe(selectedTimeframe)) {
-      if (usesRealtimeKlinePush(selectedTimeframe)) return;
-      if (!isIntradaySessionTime(nowMs, normalizedSymbol)) {
-        if (lastAutoRefreshEnd !== end) {
-          lastAutoRefreshEnd = end;
-          void ensureTimeframeData(selectedTimeframe, true);
-        }
-        return;
-      }
-      if (nowMs - (timeframeAttempts[selectedTimeframe] ?? 0) >= 60_000) {
+    if (!isIntradaySessionTime(nowMs, normalizedSymbol)) {
+      // Outside sessions there is no new data to poll: one catch-up refresh whenever
+      // the series end moves is enough (boundary completion / reopen hydration).
+      if (lastAutoRefreshEnd !== end) {
+        lastAutoRefreshEnd = end;
         void ensureTimeframeData(selectedTimeframe, true);
       }
       return;
     }
-    if (nowMs <= end + 800) return;
     if (isSubminuteTimeframe(selectedTimeframe)) {
-      if (!isIntradaySessionTime(nowMs, normalizedSymbol)) {
-        if (lastAutoRefreshEnd !== end) {
-          lastAutoRefreshEnd = end;
-          void ensureTimeframeData(selectedTimeframe, true);
-        }
-        return;
-      }
+      // Second-level periods are REST-only: poll inside the forming bar so the chart
+      // and the price-action panel track live prices instead of updating once per bar.
       if (nowMs - (timeframeAttempts[selectedTimeframe] ?? 0) >= minAutoRefreshMs(selectedTimeframe)) {
         void ensureTimeframeData(selectedTimeframe, true);
       }
       return;
     }
-    if (lastAutoRefreshEnd !== end) {
-      lastAutoRefreshEnd = end;
+    // Minute-and-above during session: trust pushes only while they actually arrive.
+    // A permission-denied market accepts the subscription but never pushes (confirmed
+    // live for A-shares), which would otherwise freeze the chart after hydration.
+    const pushable = usesRealtimeKlinePush(selectedTimeframe);
+    if (realtimeRunning && pushable) {
+      const lastPush = lastKlinePushAt[selectedTimeframe] ?? 0;
+      const pushWindow = Math.max(timeframeConfigs[selectedTimeframe].durationMs * 2.5, 90_000);
+      if (nowMs - lastPush < pushWindow) return;
+    }
+    const durationMs = timeframeConfigs[selectedTimeframe].durationMs;
+    const cadence = !pushable ? 60_000 : durationMs <= 5 * 60_000 ? 10_000 : 20_000;
+    if (nowMs - (timeframeAttempts[selectedTimeframe] ?? 0) >= cadence) {
       void ensureTimeframeData(selectedTimeframe, true);
     }
   }
@@ -1251,7 +1384,34 @@
     }
   }
 
+  function parseQuotePrice(payload: unknown): number | null {
+    const root = payload as { data?: unknown } | null;
+    const candidates: unknown[] = [root?.data ?? payload, payload];
+    const keys = ['last_price', 'cur_price', 'latest_price', 'price', 'last'];
+    for (const candidate of candidates) {
+      if (!candidate || typeof candidate !== 'object') continue;
+      const record = candidate as Record<string, unknown>;
+      for (const key of keys) {
+        const value = record[key];
+        if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value;
+      }
+      for (const nestedKey of ['quote', 'snapshot', 'basic']) {
+        const nested = record[nestedKey];
+        if (!nested || typeof nested !== 'object') continue;
+        for (const key of keys) {
+          const value = (nested as Record<string, unknown>)[key];
+          if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value;
+        }
+      }
+    }
+    return null;
+  }
+
   function handleRealtimeEvent(event: RealtimeEvent) {
+    // Drop pushes from a previously subscribed symbol: after switching symbols the old
+    // connection still delivers events during teardown/restart, and merging those bars
+    // into the new symbol's series corrupts the chart with foreign price levels.
+    if (normalizedSymbol && event.symbol && event.symbol !== normalizedSymbol) return;
     const klinePeriod = event.kind === 'kline' ? pushedTimeframe(event.payload) : null;
     if (event.kind !== 'kline' || klinePeriod === selectedTimeframe) {
       events = [event, ...events].slice(0, 10);
@@ -1259,10 +1419,17 @@
     if (event.orderflow) {
       liveOrderflow = event.orderflow;
     }
+    if (event.kind === 'quote') {
+      lastQuotePushAt = Date.now();
+      const price = parseQuotePrice(event.payload);
+      if (price !== null) liveQuotePrice = price;
+    }
     if (event.kind === 'kline' && analysis) {
+      if (klinePeriod) lastKlinePushAt = { ...lastKlinePushAt, [klinePeriod]: Date.now() };
       updateTimeframeCandles(event.payload);
     }
     if (event.kind === 'orderbook') {
+      lastOrderBookPushAt = Date.now();
       liveOrderBook = parseOrderBookPayload(event.payload) ?? liveOrderBook;
       if (liveOrderBook) orderBookError = '';
     }
@@ -1353,7 +1520,9 @@
       }
     }
     next.sort((a, b) => a.time_key - b.time_key);
-    const trimmed = next.slice(-370);
+    // Keep paged history: trimming to the API page size here would discard all
+    // backwards-paged candles on every realtime push.
+    const trimmed = next.slice(-1500);
     timeframeCandles = { ...timeframeCandles, [period]: trimmed };
     if (timeframeErrors[period]) timeframeErrors = { ...timeframeErrors, [period]: '' };
     if (period === '5m') {
@@ -1581,6 +1750,7 @@
           showPreviousCloseLine={activeTimeframeConfig.subdaily && (overlayToggles['5m:prev-close'] ?? false)}
           secondsVisible={isSubminuteTimeframe(selectedTimeframe)}
           viewScaleKey={`${analysis.symbol}-${selectedTimeframe}`}
+          livePrice={liveQuotePrice}
           onNearLeftEdge={() => void loadEarlierTimeframeHistory()}
         />
         {#if activeTimeframeConfig.subdaily}
@@ -1596,6 +1766,20 @@
           <div class="inline-warning">{timeframeErrors[selectedTimeframe]}</div>
         {:else if !timeframeLoading[selectedTimeframe] && activeTimeframeCandles.length === 0}
           <div class="book-inline-status">该周期暂无数据；秒级 K 线取决于市场、品类和行情权限。已加载周期只缓存当前标的，切换时不会重复请求。</div>
+        {/if}
+        {#if timeframeAnalysis}
+          <div class="pa-dynamic-zone">
+            <div class="pa-dynamic-col">
+              <h4>证据</h4>
+              <ul>{#each timeframeAnalysis.evidence as item}<li>{item}</li>{/each}</ul>
+            </div>
+            {#if timeframeAnalysis.risks.length}
+              <div class="pa-dynamic-col">
+                <h4>风险</h4>
+                <ul class="risk">{#each timeframeAnalysis.risks as item}<li>{item}</li>{/each}</ul>
+              </div>
+            {/if}
+          </div>
         {/if}
       </section>
 
@@ -1704,17 +1888,7 @@
           <button type="button" class:active={overlayToggles['5m:session-open']} on:click={() => toggleOverlay('5m:session-open')}>开盘价</button>
           <button type="button" class:active={overlayToggles['5m:prev-close']} on:click={() => toggleOverlay('5m:prev-close')}>昨收价</button>
         </div>
-        {#if timeframeOverlayPending}
-          <div class="subdued overlay-pending">PA 标注异步计算中，切换周期不会阻塞界面。</div>
-        {/if}
-        {#if timeframeAnalysis}
-          <h4>证据</h4>
-          <ul>{#each timeframeAnalysis.evidence as item}<li>{item}</li>{/each}</ul>
-          {#if timeframeAnalysis.risks.length}
-            <h4>风险</h4>
-            <ul class="risk">{#each timeframeAnalysis.risks as item}<li>{item}</li>{/each}</ul>
-          {/if}
-        {/if}
+        <div class="subdued overlay-pending" class:overlay-pending-hidden={!timeframeOverlayPending}>PA 标注异步计算中，切换周期不会阻塞界面。</div>
       </aside>
     </div>
 
@@ -1722,168 +1896,172 @@
       <div class="panel quant-chart-panel">
         <div class="panel-header">
           <div>
-            <div class="eyebrow">Daily Quant</div>
-            <h3>日线技术 / 量化分析</h3>
+            <div class="eyebrow">Long-term Structure</div>
+            <h3>{longTermChartView === 'daily' ? '日线技术 / 量化分析' : '月线历史 K 线'}</h3>
           </div>
-          <div class="pill {scoreClass(analysis.quant.direction_score)}">
-            {analysis.quant.regime} · 方向 {analysis.quant.direction_score}
+          <div class="longterm-view-tools">
+            <div class="longterm-view-switch" role="tablist" aria-label="中长线图表周期">
+              <button type="button" class:active={longTermChartView === 'daily'} on:click={() => setLongTermChartView('daily')}>日线</button>
+              <button type="button" class:active={longTermChartView === 'monthly'} on:click={() => setLongTermChartView('monthly')}>月线</button>
+            </div>
+            {#if longTermChartView === 'daily'}
+              <div class="pill {scoreClass(analysis.quant.direction_score)}">
+                {analysis.quant.regime} · 方向 {analysis.quant.direction_score}
+              </div>
+            {:else}
+              <div class="pill {scoreClass(analysis.monthly.score)}">{analysis.monthly.trend} · {analysis.monthly.score}</div>
+            {/if}
           </div>
         </div>
-        {#if analysis.quant.available && completedDailyCandles(analysis).length}
-          <CandleChart
-            candles={completedDailyCandles(analysis)}
-            height={380}
-            intraday={false}
-            overlays={dailyChartOverlays.lines}
-            markers={dailyChartOverlays.markers}
-            showVolume={volumeSupported}
-            priceDigits={priceDigits}
-            symbol={analysis.symbol}
-            viewScaleKey={`${analysis.symbol}-quant-daily`}
-          />
+        {#if longTermChartView === 'daily'}
+          {#if analysis.quant.available && completedDailyCandles(analysis).length}
+            {#key `daily-${analysis.symbol}`}
+              <CandleChart
+                candles={completedDailyCandles(analysis)}
+                height={400}
+                intraday={false}
+                overlays={dailyChartOverlays.lines}
+                markers={dailyChartOverlays.markers}
+                showVolume={volumeSupported}
+                priceDigits={priceDigits}
+                symbol={analysis.symbol}
+                viewScaleKey={`${analysis.symbol}-quant-daily`}
+              />
+            {/key}
+          {:else}
+            <div class="empty-state quant-empty">完整日线样本不足，量化面板暂不可用。</div>
+          {/if}
+          <div class="quant-note-grid">
+            <div>
+              <h4>量化证据</h4>
+              <ul>{#each analysis.quant.evidence.slice(0, 5) as item}<li>{item}</li>{/each}</ul>
+            </div>
+            <div>
+              <h4>风险与限制</h4>
+              <ul class="risk">
+                {#each [...analysis.quant.risks, ...analysis.quant.limitations].slice(0, 6) as item}<li>{item}</li>{/each}
+              </ul>
+            </div>
+          </div>
         {:else}
-          <div class="empty-state quant-empty">完整日线样本不足，量化面板暂不可用。</div>
+          {#key `monthly-${analysis.symbol}`}
+            <CandleChart
+              candles={analysis.monthly_candles}
+              height={400}
+              intraday={false}
+              overlays={monthlyChartOverlays.lines}
+              markers={monthlyChartOverlays.markers}
+              showVolume={volumeSupported}
+              priceDigits={priceDigits}
+              symbol={analysis.symbol}
+              viewScaleKey={`${analysis.symbol}-monthly-panel`}
+            />
+          {/key}
         {/if}
-        <div class="quant-note-grid">
-          <div>
-            <h4>量化证据</h4>
-            <ul>{#each analysis.quant.evidence.slice(0, 5) as item}<li>{item}</li>{/each}</ul>
-          </div>
-          <div>
-            <h4>风险与限制</h4>
-            <ul class="risk">
-              {#each [...analysis.quant.risks, ...analysis.quant.limitations].slice(0, 6) as item}<li>{item}</li>{/each}
-            </ul>
-          </div>
-        </div>
       </div>
 
       <aside class="panel quant-side-panel">
-        <div class="panel-header compact">
-          <h3>因子与事件</h3>
-          <span class="confidence">截至 {formatDateNumber(analysis.quant.as_of)}</span>
-        </div>
-        <div class="quant-score-box">
-          <div class="quant-score-columns">
-            <div>
-              <span>趋势方向分</span>
-              <strong class={scoreClass(analysis.quant.direction_score)}>{analysis.quant.direction_score.toFixed(1)}</strong>
-            </div>
-            <div>
-              <span>质量 / 机会分</span>
-              <strong class={scoreClass(analysis.quant.composite_score)}>{analysis.quant.composite_score.toFixed(1)}</strong>
-            </div>
+        {#if longTermChartView === 'daily'}
+          <div class="panel-header compact">
+            <h3>因子与事件</h3>
+            <span class="confidence">截至 {formatDateNumber(analysis.quant.as_of)}</span>
           </div>
-          <em>置信度 {analysis.quant.confidence} · 有效因子 {analysis.quant.valid_factor_count}/{analysis.quant.factors.length}</em>
-        </div>
-        <div class="metric-grid single quant-meta">
-          <div><span>完整日线</span><strong>{analysis.quant.completed_bars} 根</strong></div>
-          <div><span>市场状态</span><strong>{analysis.quant.regime}</strong></div>
-        </div>
-        <div class="overlay-control-row daily-overlay-controls">
-          <span>点击画线</span>
-          <button type="button" class:active={overlayToggles['d:ma']} on:click={() => toggleOverlay('d:ma')}>MA20/60</button>
-          <button type="button" class:active={overlayToggles['d:bollinger']} on:click={() => toggleOverlay('d:bollinger')}>布林</button>
-          <button type="button" class:active={overlayToggles['d:donchian']} on:click={() => toggleOverlay('d:donchian')}>Donchian</button>
-        </div>
-        <div class="overlay-control-row">
-          <span>自动标记</span>
-          <button type="button" class:active={overlayToggles['d:triangle']} on:click={() => toggleOverlay('d:triangle')}>三角</button>
-          <button type="button" class:active={overlayToggles['d:channel']} on:click={() => toggleOverlay('d:channel')}>通道</button>
-          <button type="button" class:active={overlayToggles['d:fibonacci']} on:click={() => toggleOverlay('d:fibonacci')}>斐波那契</button>
-          <button type="button" class:active={overlayToggles['d:pa']} on:click={() => toggleOverlay('d:pa')}>PA标注</button>
-          <PriceActionHelp />
-        </div>
+          <div class="quant-score-box">
+            <div class="quant-score-columns">
+              <div>
+                <span>趋势方向分</span>
+                <strong class={scoreClass(analysis.quant.direction_score)}>{analysis.quant.direction_score.toFixed(1)}</strong>
+              </div>
+              <div>
+                <span>质量 / 机会分</span>
+                <strong class={scoreClass(analysis.quant.composite_score)}>{analysis.quant.composite_score.toFixed(1)}</strong>
+              </div>
+            </div>
+            <em>置信度 {analysis.quant.confidence} · 有效因子 {analysis.quant.valid_factor_count}/{analysis.quant.factors.length}</em>
+          </div>
+          <div class="metric-grid single quant-meta">
+            <div><span>完整日线</span><strong>{analysis.quant.completed_bars} 根</strong></div>
+            <div><span>市场状态</span><strong>{analysis.quant.regime}</strong></div>
+          </div>
+          <div class="overlay-control-row daily-overlay-controls">
+            <span>点击画线</span>
+            <button type="button" class:active={overlayToggles['d:ma']} on:click={() => toggleOverlay('d:ma')}>MA20/60</button>
+            <button type="button" class:active={overlayToggles['d:bollinger']} on:click={() => toggleOverlay('d:bollinger')}>布林</button>
+            <button type="button" class:active={overlayToggles['d:donchian']} on:click={() => toggleOverlay('d:donchian')}>Donchian</button>
+          </div>
+          <div class="overlay-control-row">
+            <span>自动标记</span>
+            <button type="button" class:active={overlayToggles['d:triangle']} on:click={() => toggleOverlay('d:triangle')}>三角</button>
+            <button type="button" class:active={overlayToggles['d:channel']} on:click={() => toggleOverlay('d:channel')}>通道</button>
+            <button type="button" class:active={overlayToggles['d:fibonacci']} on:click={() => toggleOverlay('d:fibonacci')}>斐波那契</button>
+            <button type="button" class:active={overlayToggles['d:pa']} on:click={() => toggleOverlay('d:pa')}>PA标注</button>
+            <PriceActionHelp />
+          </div>
 
-        <h4>最新完整日事件</h4>
-        <div class="event-chips">
-          {#if analysis.quant.events.length === 0}
-            <span class="event-chip neutral">无新增事件</span>
+          <h4>最新完整日事件</h4>
+          <div class="event-chips">
+            {#if analysis.quant.events.length === 0}
+              <span class="event-chip neutral">无新增事件</span>
+            {/if}
+            {#each analysis.quant.events as event}
+              <span class="event-chip {directionClass(event.direction)}" title={event.description}>
+                {event.label} · {event.strength.toFixed(0)}
+              </span>
+            {/each}
+          </div>
+
+          <h4>因子贡献</h4>
+          <div class="factor-table">
+            <div class="factor-row factor-head">
+              <span>因子</span><span>数值</span><span>标准化/评分</span><span>贡献</span>
+            </div>
+            {#each sortedQuantFactors(analysis) as factor}
+              <div class="factor-row">
+                <span class="factor-name">{factor.label}</span>
+                <span>{formatFactorValue(factor.value, factor.unit)}</span>
+                <span>{factor.z_score === null ? '--' : factor.z_score.toFixed(2)}</span>
+                <strong class={directionClass(factor.direction)}>{factor.impact >= 0 ? '+' : ''}{factor.impact.toFixed(1)}</strong>
+                <em>{factor.interpretation}</em>
+              </div>
+            {/each}
+          </div>
+        {:else}
+          <div class="panel-header compact">
+            <h3>月线涨跌分析</h3>
+            <span class="confidence">置信度 {analysis.monthly.confidence}</span>
+          </div>
+          <div class="metric-grid">
+            <div><span>样本</span><strong>{analysis.monthly.bars} 月</strong></div>
+            <div><span>涨 / 跌</span><strong>{analysis.monthly.up_months} / {analysis.monthly.down_months}</strong></div>
+            <div><span>累计涨跌</span><strong class={signedClass(analysis.monthly.total_return_pct)}>{formatPercent(analysis.monthly.total_return_pct)}</strong></div>
+            <div><span>月均涨跌</span><strong class={signedClass(analysis.monthly.avg_monthly_return_pct)}>{formatPercent(analysis.monthly.avg_monthly_return_pct)}</strong></div>
+            <div><span>最大回撤</span><strong class="negative">{formatPercent(analysis.monthly.max_drawdown_pct)}</strong></div>
+            <div><span>区间位置</span><strong>{formatPercent(analysis.monthly.position_in_range_pct, 0)}</strong></div>
+            <button type="button" class="metric-card clickable" class:active={overlayToggles['m:ma']} on:click={() => toggleOverlay('m:ma')}>
+              <span>MA3 / MA6 · 点击画线</span><strong>{displayPrice(analysis.monthly.ma3)} / {displayPrice(analysis.monthly.ma6)}</strong>
+            </button>
+            <button type="button" class="metric-card clickable" class:active={overlayToggles['m:support']} on:click={() => toggleOverlay('m:support')}>
+              <span>支撑 / 压力 · 点击画线</span><strong>{displayPrice(analysis.monthly.support)} / {displayPrice(analysis.monthly.resistance)}</strong>
+            </button>
+          </div>
+          <div class="overlay-control-row">
+            <span>自动标记</span>
+            <button type="button" class:active={overlayToggles['m:triangle']} on:click={() => toggleOverlay('m:triangle')}>三角</button>
+            <button type="button" class:active={overlayToggles['m:channel']} on:click={() => toggleOverlay('m:channel')}>通道</button>
+            <button type="button" class:active={overlayToggles['m:fibonacci']} on:click={() => toggleOverlay('m:fibonacci')}>斐波那契</button>
+            <button type="button" class:active={overlayToggles['m:pa']} on:click={() => toggleOverlay('m:pa')}>PA标注</button>
+            <PriceActionHelp />
+          </div>
+          <h4>证据</h4>
+          <ul>{#each analysis.monthly.evidence as item}<li>{item}</li>{/each}</ul>
+          {#if analysis.monthly.risks.length}
+            <h4>风险</h4>
+            <ul class="risk">{#each analysis.monthly.risks as item}<li>{item}</li>{/each}</ul>
           {/if}
-          {#each analysis.quant.events as event}
-            <span class="event-chip {directionClass(event.direction)}" title={event.description}>
-              {event.label} · {event.strength.toFixed(0)}
-            </span>
-          {/each}
-        </div>
-
-        <h4>因子贡献</h4>
-        <div class="factor-table">
-          <div class="factor-row factor-head">
-            <span>因子</span><span>数值</span><span>标准化/评分</span><span>贡献</span>
-          </div>
-          {#each sortedQuantFactors(analysis) as factor}
-            <div class="factor-row">
-              <span class="factor-name">{factor.label}</span>
-              <span>{formatFactorValue(factor.value, factor.unit)}</span>
-              <span>{factor.z_score === null ? '--' : factor.z_score.toFixed(2)}</span>
-              <strong class={directionClass(factor.direction)}>{factor.impact >= 0 ? '+' : ''}{factor.impact.toFixed(1)}</strong>
-              <em>{factor.interpretation}</em>
-            </div>
-          {/each}
-        </div>
-      </aside>
-
-    </section>
-
-    <div class="dashboard-grid timeframe-grid monthly-grid">
-      <section class="panel chart-panel wide">
-        <div class="panel-header">
-          <div>
-            <div class="eyebrow">Monthly Structure</div>
-            <h3>月线历史 K 线</h3>
-          </div>
-          <div class="pill {scoreClass(analysis.monthly.score)}">{analysis.monthly.trend} · {analysis.monthly.score}</div>
-        </div>
-        <CandleChart
-          candles={analysis.monthly_candles}
-          height={400}
-          intraday={false}
-          overlays={monthlyChartOverlays.lines}
-          markers={monthlyChartOverlays.markers}
-          showVolume={volumeSupported}
-          priceDigits={priceDigits}
-          symbol={analysis.symbol}
-          viewScaleKey={`${analysis.symbol}-monthly-panel`}
-        />
-      </section>
-
-      <aside class="panel analysis-panel">
-        <div class="panel-header compact">
-          <h3>月线涨跌分析</h3>
-          <span class="confidence">置信度 {analysis.monthly.confidence}</span>
-        </div>
-        <div class="metric-grid">
-          <div><span>样本</span><strong>{analysis.monthly.bars} 月</strong></div>
-          <div><span>涨 / 跌</span><strong>{analysis.monthly.up_months} / {analysis.monthly.down_months}</strong></div>
-          <div><span>累计涨跌</span><strong class={signedClass(analysis.monthly.total_return_pct)}>{formatPercent(analysis.monthly.total_return_pct)}</strong></div>
-          <div><span>月均涨跌</span><strong class={signedClass(analysis.monthly.avg_monthly_return_pct)}>{formatPercent(analysis.monthly.avg_monthly_return_pct)}</strong></div>
-          <div><span>最大回撤</span><strong class="negative">{formatPercent(analysis.monthly.max_drawdown_pct)}</strong></div>
-          <div><span>区间位置</span><strong>{formatPercent(analysis.monthly.position_in_range_pct, 0)}</strong></div>
-          <button type="button" class="metric-card clickable" class:active={overlayToggles['m:ma']} on:click={() => toggleOverlay('m:ma')}>
-            <span>MA3 / MA6 · 点击画线</span><strong>{displayPrice(analysis.monthly.ma3)} / {displayPrice(analysis.monthly.ma6)}</strong>
-          </button>
-          <button type="button" class="metric-card clickable" class:active={overlayToggles['m:support']} on:click={() => toggleOverlay('m:support')}>
-            <span>支撑 / 压力 · 点击画线</span><strong>{displayPrice(analysis.monthly.support)} / {displayPrice(analysis.monthly.resistance)}</strong>
-          </button>
-        </div>
-        <div class="overlay-control-row">
-          <span>自动标记</span>
-          <button type="button" class:active={overlayToggles['m:triangle']} on:click={() => toggleOverlay('m:triangle')}>三角</button>
-          <button type="button" class:active={overlayToggles['m:channel']} on:click={() => toggleOverlay('m:channel')}>通道</button>
-          <button type="button" class:active={overlayToggles['m:fibonacci']} on:click={() => toggleOverlay('m:fibonacci')}>斐波那契</button>
-          <button type="button" class:active={overlayToggles['m:pa']} on:click={() => toggleOverlay('m:pa')}>PA标注</button>
-          <PriceActionHelp />
-        </div>
-        <h4>证据</h4>
-        <ul>{#each analysis.monthly.evidence as item}<li>{item}</li>{/each}</ul>
-        {#if analysis.monthly.risks.length}
-          <h4>风险</h4>
-          <ul class="risk">{#each analysis.monthly.risks as item}<li>{item}</li>{/each}</ul>
         {/if}
       </aside>
 
-    </div>
+    </section>
 
     <section class="quant-strategy-section">
       <div class="quant-strategies">

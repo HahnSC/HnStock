@@ -299,6 +299,14 @@ pub struct OrderBookLevel {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct RtTick {
+    pub price: f64,
+    pub time_ms: i64,
+    pub volume: f64,
+    pub sequence: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct OrderBookSnapshot {
     pub time_ms: i64,
     pub bids: Vec<OrderBookLevel>,

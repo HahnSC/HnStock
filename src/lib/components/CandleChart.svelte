@@ -42,6 +42,9 @@
   export let secondsVisible = false;
   export let viewScaleKey = 'default';
   export let onNearLeftEdge: (() => void) | undefined = undefined;
+  // Last traded price from realtime quote pushes: ticks the stats line and the
+  // right-edge quote badge between candle updates. Null falls back to candle close.
+  export let livePrice: number | null = null;
 
   const viewScaleOptions = [
     { label: 'x0.5', value: 0.5 },
@@ -64,7 +67,16 @@
     priceY: number;
     labelX: number;
     labelY: number;
-  };
+  }
+
+  interface LineTagGeometry {
+    key: string;
+    text: string;
+    color: string;
+    textColor: string;
+    x: number;
+    y: number;
+  }
   type ReferenceTagGeometry = {
     x: number;
     y: number;
@@ -84,6 +96,7 @@
   let lastTailTimeKey = 0;
   let lastHeadTimeKey = 0;
   let bidBookGeometry: BookGeometry | null = null;
+  let lineTagGeometries: LineTagGeometry[] = [];
   let askBookGeometry: BookGeometry | null = null;
   let bookLayoutFrame = 0;
   let showVolumeAverage = false;
@@ -105,7 +118,8 @@
   $: askDepthVolume = aggregateBookVolume(orderBook?.asks ?? []);
   $: bidDepthCount = aggregateBookCount(orderBook?.bids ?? []);
   $: askDepthCount = aggregateBookCount(orderBook?.asks ?? []);
-  $: sessionStats = intraday ? buildSessionStats(candles) : null;
+  $: sessionStats = intraday ? buildSessionStats(candles, livePrice) : null;
+  $: if (livePrice !== null) scheduleBookLayout();
   $: axisReferenceOpen = sessionStats?.open ?? null;
   $: sessionReference = intraday ? buildSessionReference(candles) : null;
   $: if (candleSeries) {
@@ -537,6 +551,7 @@
     }
     updateSessionReferenceTagLayout();
     updateLatestQuoteLayout();
+    updateLineTagLayout();
     const bid = orderBook?.bids?.[0] ?? null;
     const ask = orderBook?.asks?.[0] ?? null;
     if (!intraday || !candles.length || (!bid && !ask)) {
@@ -609,6 +624,75 @@
     askBookGeometry = ask ? geometryFor(ask.price, askDepthVolume, 'up', x + columnWidth + columnGap) : null;
   }
 
+  // Right-edge meaning tags: horizontal overlay rays (昨高/昨低/HTF 前高前低/Fib 等)
+  // are otherwise indistinguishable — annotate each with a solid tag pinned to the
+  // line's right end so the chart legend lives inside the chart itself.
+  function horizontalOverlayLines(): ChartOverlayLine[] {
+    return overlays.filter((line) => {
+      if (!line.label?.trim() || line.points.length < 2) return false;
+      const first = line.points[0]?.value ?? 0;
+      if (!(first > 0)) return false;
+      const tolerance = Math.max(first * 1e-6, 1e-9);
+      return line.points.every((point) => Math.abs(point.value - first) <= tolerance);
+    });
+  }
+
+  function tagTextColor(hexColor: string): string {
+    const hex = hexColor.replace('#', '');
+    if (hex.length < 6) return '#e2e8f0';
+    const r = parseInt(hex.slice(0, 2), 16) / 255;
+    const g = parseInt(hex.slice(2, 4), 16) / 255;
+    const b = parseInt(hex.slice(4, 6), 16) / 255;
+    const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    return luminance > 0.42 ? '#0b0f14' : '#f1f5f9';
+  }
+
+  function updateLineTagLayout() {
+    if (!chart || !candleSeries || !container) {
+      lineTagGeometries = [];
+      return;
+    }
+    const horizontal = horizontalOverlayLines();
+    if (!horizontal.length) {
+      lineTagGeometries = [];
+      return;
+    }
+    const paneWidth = chart.timeScale().width();
+    const shellWidth = container.clientWidth;
+    const priceAxisWidth = Math.max(0, Math.ceil(chart.priceScale('right').width() || 0));
+    const plotRight = Math.max(1, Math.min(paneWidth, shellWidth - priceAxisWidth));
+    const tags: Array<LineTagGeometry & { rawY: number }> = [];
+    for (const line of horizontal) {
+      const price = line.points.at(-1)?.value ?? 0;
+      const coordinate = candleSeries.priceToCoordinate(price);
+      if (coordinate === null || coordinate === undefined || !Number.isFinite(coordinate)) continue;
+      if (coordinate < 2 || coordinate > height - 2) continue;
+      const priceText = formatChartPrice(price);
+      const text = `${line.label} ${priceText}`;
+      tags.push({
+        key: line.key,
+        text,
+        color: line.color,
+        textColor: tagTextColor(line.color),
+        x: plotRight - 3,
+        y: coordinate,
+        rawY: coordinate
+      });
+    }
+    // Vertical collision control: lines cluster at nearby prices, so spread the
+    // tags by a minimum pixel gap while keeping their order price-faithful.
+    // Forward-only spreading is monotone and therefore overlap-free; tags are
+    // ~18px tall at the 10px font size, so the gap must exceed that.
+    tags.sort((a, b) => a.rawY - b.rawY);
+    const minGap = 19;
+    for (let index = 1; index < tags.length; index += 1) {
+      const previous = tags[index - 1]!;
+      const current = tags[index]!;
+      if (current.y - previous.y < minGap) current.y = previous.y + minGap;
+    }
+    lineTagGeometries = tags.map(({ rawY: _rawY, ...tag }) => tag);
+  }
+
   function updateSessionReferenceTagLayout() {
     if (!candleSeries || !intraday || !sessionReference) {
       sessionOpenTagGeometry = null;
@@ -632,7 +716,7 @@
   }
 
   function updateLatestQuoteLayout() {
-    const latestClose = candles.at(-1)?.close;
+    const latestClose = effectiveLatestClose(candles) ?? undefined;
     if (!intraday || !latestClose || !(latestClose > 0) || !candleSeries) {
       latestQuoteY = null;
       return;
@@ -827,7 +911,13 @@
     return `${base}/${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%`;
   }
 
-  function buildSessionStats(items: Candle[]): {
+  function effectiveLatestClose(items: Candle[]): number | null {
+    if (livePrice !== null && livePrice > 0) return livePrice;
+    const close = items.at(-1)?.close;
+    return close && close > 0 ? close : null;
+  }
+
+  function buildSessionStats(items: Candle[], _tick: number | null = null): {
     close: number;
     open: number;
     previousClose: number | null;
@@ -838,11 +928,12 @@
   } | null {
     const latest = items.at(-1);
     const reference = buildSessionReference(items);
-    if (!latest || !reference) return null;
-    const openChange = latest.close - reference.open;
-    const previousChange = reference.previousClose !== null ? latest.close - reference.previousClose : null;
+    const close = effectiveLatestClose(items);
+    if (!latest || !reference || close === null) return null;
+    const openChange = close - reference.open;
+    const previousChange = reference.previousClose !== null ? close - reference.previousClose : null;
     return {
-      close: latest.close,
+      close,
       open: reference.open,
       previousClose: reference.previousClose,
       openChange,
@@ -1005,6 +1096,7 @@
           较昨收 {(sessionStats.previousChange ?? 0) >= 0 ? '+' : ''}{sessionStats.previousPct.toFixed(2)}%
         </strong>
       {/if}
+      <em class="chart-stats-ref">开 {formatChartPrice(sessionStats.open)}{sessionStats.previousClose !== null ? ` · 昨收 ${formatChartPrice(sessionStats.previousClose)}` : ''}</em>
     </div>
   {/if}
   {#if showVolumeAverage}
@@ -1020,7 +1112,7 @@
       title="最后一根 K 线实时报价与当前周期倒计时"
       style={`top:${latestQuoteY}px`}
     >
-      <strong>{formatChartPrice(latestCandle.close)}</strong>
+      <strong>{formatChartPrice(effectiveLatestClose(candles) ?? latestCandle.close)}</strong>
       {#if countdownText}<span>{countdownText}</span>{/if}
     </div>
   {/if}
@@ -1048,6 +1140,14 @@
       昨收 {formatChartPrice(sessionReference?.previousClose ?? 0)}
     </div>
   {/if}
+  {#each lineTagGeometries as tag (tag.key)}
+    <div
+      class="line-tag"
+      style={`left:${tag.x}px;top:${tag.y}px;background:${tag.color};color:${tag.textColor};--tag-bg:${tag.color}`}
+    >
+      {tag.text}
+    </div>
+  {/each}
   {#if bidBookGeometry && bestBid}
     <div
       class="book-price-line bid"
@@ -1104,7 +1204,10 @@
     top: 8px;
     left: 10px;
     display: flex;
-    gap: 8px;
+    flex-wrap: wrap;
+    max-width: min(72%, 560px);
+    row-gap: 2px;
+    column-gap: 8px;
     align-items: center;
     padding: 4px 7px;
     border: 1px solid rgba(148, 163, 184, 0.11);
@@ -1114,6 +1217,14 @@
     font-size: 11px;
     line-height: 1.2;
     pointer-events: none;
+  }
+
+  .chart-stats .chart-stats-ref {
+    flex-basis: 100%;
+    color: #7f8ea3;
+    font-size: 10px;
+    font-style: normal;
+    letter-spacing: 0.01em;
   }
 
   .chart-stats strong.positive {
@@ -1237,6 +1348,30 @@
     pointer-events: none;
     transform: translateY(-50%);
     white-space: nowrap;
+  }
+
+  .line-tag {
+    position: absolute;
+    z-index: 3;
+    transform: translate(-100%, -50%);
+    padding: 2px 7px 2px 8px;
+    border-radius: 3px;
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.45;
+    white-space: nowrap;
+    pointer-events: none;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+  }
+  .line-tag::before {
+    content: '';
+    position: absolute;
+    left: -5px;
+    top: 50%;
+    transform: translateY(-50%);
+    border-top: 4.5px solid transparent;
+    border-bottom: 4.5px solid transparent;
+    border-right: 5px solid var(--tag-bg, transparent);
   }
 
   .session-ref-tag.open {

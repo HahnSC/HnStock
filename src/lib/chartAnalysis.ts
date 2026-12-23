@@ -1402,7 +1402,7 @@ function renderFibonacciBundle(
     const lineWidth = isConfluent ? 2 : 1;
     const line = makeLine(
       `${prefix}-fib-${String(level.ratio).replace('.', '_')}`,
-      `${tfTag}Fib ${pctText}`,
+      `${tfTag}Fib ${pctText}${isConfluent ? '★' : ''}`,
       level.color,
       [point(plotStartCandle, level.price), point(lastDetail, level.price)],
       lineStyle,
@@ -1410,24 +1410,8 @@ function renderFibonacciBundle(
     );
     if (line) lines.push(line);
 
-    const showLabel = isConfluent || !compactLabels || (level.ratio !== 0.236 && level.ratio !== 0.786);
-    if (showLabel) {
-      const badge = isConfluent
-        ? compactLabels
-          ? `${tfTag}${pctText}★`
-          : `${tfTag}${pctText} ★${level.confluentWith}`
-        : `${tfTag}${pctText}`;
-      markers.push({
-        time_key: lastDetail.time_key,
-        date: lastDetail.date,
-        position: 'atPriceMiddle',
-        shape: 'circle',
-        color: level.color,
-        text: badge,
-        price: level.price,
-        size: isConfluent ? 0.42 : 0.3
-      });
-    }
+    // End-of-line level labels are rendered as solid right-edge tags inside
+    // CandleChart (superseding the old per-price circle markers).
   });
 
   // If price just broke beyond 0% into active extension, show 127.2% Fib extension target
@@ -1444,16 +1428,6 @@ function renderFibonacciBundle(
       );
       if (extLine) {
         lines.push(extLine);
-        markers.push({
-          time_key: lastDetail.time_key,
-          date: lastDetail.date,
-          position: 'atPriceMiddle',
-          shape: 'circle',
-          color: '#22d3ee',
-          text: `${tfTag}127.2%`,
-          price: extPrice,
-          size: 0.3
-        });
       }
     }
   }
@@ -2610,19 +2584,22 @@ function priceActionOverlay(
     }
   }
 
-  // 6. Two-Legged Pullback Counts (H1/H2/L1/L2) & Strict Three-Push Wedge
+  // 6. Classical Reversal Structures (双顶/双底/头肩) & Strict Three-Push Wedge
   if (!subminute) {
-    const effectiveDirection: 'up' | 'down' | 'flat' = regime.direction !== 'flat'
-      ? regime.direction
-      : htfBias >= 22
-        ? 'up'
-        : htfBias <= -22
-          ? 'down'
-          : 'flat';
-    const allowDirection = (effectiveDirection === 'up' && htfBias > -26)
-      || (effectiveDirection === 'down' && htfBias < 26);
-    if (allowDirection) {
-      events.push(...pullbackCountEvents(window, effectiveDirection, latestAtr, ema20Series, tickSize));
+    const classical = classicalPatternSignals(window, pivotWidth, latestAtr, tickSize);
+    events.push(...classical.events);
+    for (const neck of classical.necklines) {
+      const startCandle = window[neck.startIndex];
+      if (!startCandle) continue;
+      const line = makeLine(
+        `${prefix}-pa-neckline-${neck.kind}`,
+        neck.label,
+        neck.color,
+        [point(startCandle, neck.startValue), point(latest, neck.endValue)],
+        'dashed',
+        1
+      );
+      if (line) lines.push(line);
     }
     events.push(...strictWedgeEvents(window, pivotWidth, latestAtr, tickSize));
   }
@@ -2829,158 +2806,273 @@ function classifyPriceActionRegime(
   };
 }
 
-function pullbackCountEvents(
+interface ClassicalNeckline {
+  kind: string;
+  startIndex: number;
+  startValue: number;
+  endValue: number;
+  label: string;
+  color: string;
+}
+
+function alternatingPivots(pivots: Pivot[]): Pivot[] {
+  const out: Pivot[] = [];
+  for (const pivot of pivots) {
+    const last = out[out.length - 1];
+    if (!last) {
+      out.push(pivot);
+      continue;
+    }
+    if (last.type === pivot.type) {
+      const better = pivot.type === 'high' ? pivot.price >= last.price : pivot.price <= last.price;
+      if (better) out[out.length - 1] = pivot;
+      continue;
+    }
+    out.push(pivot);
+  }
+  return out;
+}
+
+function classicalPatternSignals(
   candles: Candle[],
-  direction: 'up' | 'down' | 'flat',
+  pivotWidth: number,
   atr: number,
-  ema20Series: number[],
   tickSize: number
-): PriceActionEvent[] {
-  if (direction === 'flat' || candles.length < 18) return [];
+): { events: PriceActionEvent[]; necklines: ClassicalNeckline[] } {
   const events: PriceActionEvent[] = [];
-  const start = Math.max(12, candles.length - 48);
+  const necklines: ClassicalNeckline[] = [];
+  if (candles.length < 30 || atr <= 0) return { events, necklines };
 
-  let armed = false;
-  let count = 0;
-  let impulseExtreme: number | null = null;
-  let majorOrigin: number | null = null;
-  let lastTriggerIdx = -999;
-  let pullbackBars = 0;
+  const alt = alternatingPivots(extractZigZagSwings(candles, 1.9, 2, tickSize));
+  const recencyMax = Math.max(24, Math.floor(candles.length * 0.55));
+  const latestIndex = candles.length - 1;
+  const lastClose = candles[latestIndex]!.close;
+  const highs = alt.filter((item) => item.type === 'high');
+  const lows = alt.filter((item) => item.type === 'low');
 
-  for (let index = start; index < candles.length; index += 1) {
-    const candle = candles[index]!;
-    const previous = candles[index - 1]!;
-    const range = Math.max(candle.high - candle.low, 1e-9);
-    const closePos = (candle.close - candle.low) / range;
-    const ema20 = ema20Series[index] ?? candle.close;
+  const lowBetween = (from: number, to: number): Pivot | null => {
+    let best: Pivot | null = null;
+    for (const pivot of alt) {
+      if (pivot.type !== 'low' || pivot.index <= from || pivot.index >= to) continue;
+      if (!best || pivot.price < best.price) best = pivot;
+    }
+    return best;
+  };
+  const highBetween = (from: number, to: number): Pivot | null => {
+    let best: Pivot | null = null;
+    for (const pivot of alt) {
+      if (pivot.type !== 'high' || pivot.index <= from || pivot.index >= to) continue;
+      if (!best || pivot.price > best.price) best = pivot;
+    }
+    return best;
+  };
+  const closeBeyondSince = (level: number, since: number, direction: 'up' | 'down', pad: number): boolean => {
+    for (let index = since + 1; index < candles.length; index += 1) {
+      const close = candles[index]!.close;
+      if (direction === 'up' && close > level + pad) return true;
+      if (direction === 'down' && close < level - pad) return true;
+    }
+    return false;
+  };
 
-    if (direction === 'up') {
-      // Reset on fresh swing high breakout
-      if (impulseExtreme !== null && candle.high > impulseExtreme + tickSize) {
-        count = 0;
-        impulseExtreme = null;
-        majorOrigin = null;
-        armed = false;
-        pullbackBars = 0;
-      }
+  const minSeparation = Math.max(4, pivotWidth * 2);
+  let windowHigh = -Infinity;
+  let windowLow = Infinity;
+  for (const candle of candles) {
+    windowHigh = Math.max(windowHigh, candle.high);
+    windowLow = Math.min(windowLow, candle.low);
+  }
+  const windowRange = Math.max(windowHigh - windowLow, tickSize);
 
-      if (candle.low < previous.low - tickSize * 0.5) {
-        if (impulseExtreme === null) {
-          const priorSlice = candles.slice(Math.max(0, index - 16), index);
-          const hi = Math.max(...priorSlice.map((item) => item.high));
-          const lo = Math.min(...priorSlice.map((item) => item.low));
-          if (hi - lo < atr * 1.7) continue;
-          impulseExtreme = hi;
-          majorOrigin = lo;
-          count = 0;
-        }
-        pullbackBars += 1;
-        armed = true;
-      }
-
-      // Premise invalidation: pullback broke below impulse origin
-      if (majorOrigin !== null && candle.close < majorOrigin - atr * 0.15) {
-        count = 0;
-        impulseExtreme = null;
-        majorOrigin = null;
-        armed = false;
-        pullbackBars = 0;
-        continue;
-      }
-
-      const separatedLeg = count === 0 ? pullbackBars >= 1 : index - lastTriggerIdx >= 2 && pullbackBars >= 1;
-      const pullbackDepthOk = impulseExtreme !== null && impulseExtreme - Math.min(candle.low, previous.low) >= atr * 0.55;
+  // ---- 双顶 / 双底 (double top / bottom) ----
+  if (highs.length >= 2) {
+    const h1 = highs[highs.length - 2]!;
+    const h2 = highs[highs.length - 1]!;
+    const mid = lowBetween(h1.index, h2.index);
+    if (mid) {
+      const minDepth = Math.max(atr * 2.2, tickSize * 8);
+      const depth = Math.min(h1.price, h2.price) - mid.price;
+      const similarity = Math.max(depth * 0.2, tickSize * 3);
+      const peak = Math.max(h1.price, h2.price);
+      const recentEnough = latestIndex - h2.index <= recencyMax;
+      const playedOut = lastClose < mid.price - depth * 1.5;
+      const rangePosition = (Math.min(h1.price, h2.price) - windowLow) / windowRange;
       if (
-        armed
-        && separatedLeg
-        && pullbackDepthOk
-        && candle.high > previous.high + tickSize * 0.5
-        && candle.close >= candle.open
-        && closePos >= 0.55
+        rangePosition >= 0.55
+        && Math.abs(h1.price - h2.price) <= similarity
+        && depth >= minDepth
+        && h2.index - h1.index >= Math.max(minSeparation, Math.floor(candles.length * 0.07))
+        && recentEnough
+        && !playedOut
+        && !closeBeyondSince(peak, h2.index, 'up', atr * 0.15)
       ) {
-        count += 1;
-        lastTriggerIdx = index;
-        armed = false;
-        pullbackBars = 0;
-        const nearEma = Math.abs(Math.min(candle.low, previous.low) - ema20) <= atr * 0.65;
-        if (count === 1 || count === 2) {
-          events.push({
-            kind: `high-${count}`,
-            index,
-            label: `H${count}`,
-            color: count === 1 ? '#38bdf8' : '#f97316',
-            position: 'belowBar',
-            shape: 'circle',
-            priority: count === 2 ? (nearEma ? 6 : 5) : 2,
-            size: count === 2 ? 0.52 : 0.4,
-            direction: 'up'
-          });
-        }
-      }
-    } else {
-      if (impulseExtreme !== null && candle.low < impulseExtreme - tickSize) {
-        count = 0;
-        impulseExtreme = null;
-        majorOrigin = null;
-        armed = false;
-        pullbackBars = 0;
-      }
-
-      if (candle.high > previous.high + tickSize * 0.5) {
-        if (impulseExtreme === null) {
-          const priorSlice = candles.slice(Math.max(0, index - 16), index);
-          const lo = Math.min(...priorSlice.map((item) => item.low));
-          const hi = Math.max(...priorSlice.map((item) => item.high));
-          if (hi - lo < atr * 1.7) continue;
-          impulseExtreme = lo;
-          majorOrigin = hi;
-          count = 0;
-        }
-        pullbackBars += 1;
-        armed = true;
-      }
-
-      if (majorOrigin !== null && candle.close > majorOrigin + atr * 0.15) {
-        count = 0;
-        impulseExtreme = null;
-        majorOrigin = null;
-        armed = false;
-        pullbackBars = 0;
-        continue;
-      }
-
-      const separatedLeg = count === 0 ? pullbackBars >= 1 : index - lastTriggerIdx >= 2 && pullbackBars >= 1;
-      const pullbackDepthOk = impulseExtreme !== null && Math.max(candle.high, previous.high) - impulseExtreme >= atr * 0.55;
-      if (
-        armed
-        && separatedLeg
-        && pullbackDepthOk
-        && candle.low < previous.low - tickSize * 0.5
-        && candle.close <= candle.open
-        && closePos <= 0.45
-      ) {
-        count += 1;
-        lastTriggerIdx = index;
-        armed = false;
-        pullbackBars = 0;
-        const nearEma = Math.abs(Math.max(candle.high, previous.high) - ema20) <= atr * 0.65;
-        if (count === 1 || count === 2) {
-          events.push({
-            kind: `low-${count}`,
-            index,
-            label: `L${count}`,
-            color: count === 1 ? '#38bdf8' : '#22c55e',
-            position: 'aboveBar',
-            shape: 'circle',
-            priority: count === 2 ? (nearEma ? 6 : 5) : 2,
-            size: count === 2 ? 0.52 : 0.4,
-            direction: 'down'
-          });
-        }
+        events.push({
+          kind: 'double-top',
+          index: h2.index,
+          label: '双顶',
+          color: '#fb7185',
+          position: 'aboveBar',
+          shape: 'square',
+          priority: 5,
+          size: 0.6,
+          direction: 'down'
+        });
+        necklines.push({
+          kind: 'double-top',
+          startIndex: mid.index,
+          startValue: mid.price,
+          endValue: mid.price,
+          label: '双顶颈线',
+          color: '#fb7185'
+        });
       }
     }
   }
-  return events;
+
+  if (lows.length >= 2) {
+    const l1 = lows[lows.length - 2]!;
+    const l2 = lows[lows.length - 1]!;
+    const mid = highBetween(l1.index, l2.index);
+    if (mid) {
+      const minDepth = Math.max(atr * 2.2, tickSize * 8);
+      const depth = mid.price - Math.max(l1.price, l2.price);
+      const similarity = Math.max(depth * 0.2, tickSize * 3);
+      const trough = Math.min(l1.price, l2.price);
+      const recentEnough = latestIndex - l2.index <= recencyMax;
+      const playedOut = lastClose > mid.price + depth * 1.5;
+      const rangePosition = (windowHigh - Math.max(l1.price, l2.price)) / windowRange;
+      if (
+        rangePosition >= 0.55
+        && Math.abs(l1.price - l2.price) <= similarity
+        && depth >= minDepth
+        && l2.index - l1.index >= Math.max(minSeparation, Math.floor(candles.length * 0.07))
+        && recentEnough
+        && !playedOut
+        && !closeBeyondSince(trough, l2.index, 'down', atr * 0.15)
+      ) {
+        events.push({
+          kind: 'double-bottom',
+          index: l2.index,
+          label: '双底',
+          color: '#34d399',
+          position: 'belowBar',
+          shape: 'square',
+          priority: 5,
+          size: 0.6,
+          direction: 'up'
+        });
+        necklines.push({
+          kind: 'double-bottom',
+          startIndex: mid.index,
+          startValue: mid.price,
+          endValue: mid.price,
+          label: '双底颈线',
+          color: '#34d399'
+        });
+      }
+    }
+  }
+
+  // ---- 头肩顶 / 头肩底 (head & shoulders) ----
+  if (highs.length >= 3) {
+    const h1 = highs[highs.length - 3]!;
+    const h2 = highs[highs.length - 2]!;
+    const h3 = highs[highs.length - 1]!;
+    const m1 = lowBetween(h1.index, h2.index);
+    const m2 = lowBetween(h2.index, h3.index);
+    if (m1 && m2) {
+      const headEdge = Math.max(atr * 0.22, tickSize * 2);
+      const shoulderTolerance = Math.max(atr * 0.55, tickSize * 5);
+      const minTroughDepth = Math.max(atr * 1.1, tickSize * 5);
+      const recentEnough = latestIndex - h3.index <= recencyMax;
+      const neckLevel = (m1.price + m2.price) / 2;
+      const headHeight = h2.price - neckLevel;
+      const playedOut = lastClose < neckLevel - headHeight * 1.5;
+      if (
+        h2.price - Math.max(h1.price, h3.price) >= headEdge
+        && Math.abs(h1.price - h3.price) <= shoulderTolerance
+        && Math.min(h1.price, h2.price) - m1.price >= minTroughDepth
+        && Math.min(h2.price, h3.price) - m2.price >= minTroughDepth
+        && h3.index - h1.index >= minSeparation * 2
+        && recentEnough
+        && !playedOut
+        && !closeBeyondSince(h2.price, h3.index, 'up', atr * 0.15)
+      ) {
+        events.push({
+          kind: 'head-shoulders-top',
+          index: h3.index,
+          label: '头肩顶',
+          color: '#f87171',
+          position: 'aboveBar',
+          shape: 'square',
+          priority: 6,
+          size: 0.66,
+          direction: 'down'
+        });
+        const span = Math.max(1, m2.index - m1.index);
+        const slope = (m2.price - m1.price) / span;
+        necklines.push({
+          kind: 'hs-top',
+          startIndex: m1.index,
+          startValue: m1.price,
+          endValue: m2.price + slope * (latestIndex - m2.index),
+          label: '头肩顶颈线',
+          color: '#f87171'
+        });
+      }
+    }
+  }
+
+  if (lows.length >= 3) {
+    const l1 = lows[lows.length - 3]!;
+    const l2 = lows[lows.length - 2]!;
+    const l3 = lows[lows.length - 1]!;
+    const m1 = highBetween(l1.index, l2.index);
+    const m2 = highBetween(l2.index, l3.index);
+    if (m1 && m2) {
+      const headEdge = Math.max(atr * 0.22, tickSize * 2);
+      const shoulderTolerance = Math.max(atr * 0.55, tickSize * 5);
+      const minTroughDepth = Math.max(atr * 1.1, tickSize * 5);
+      const recentEnough = latestIndex - l3.index <= recencyMax;
+      const neckLevel = (m1.price + m2.price) / 2;
+      const headHeight = neckLevel - l2.price;
+      const playedOut = lastClose > neckLevel + headHeight * 1.5;
+      if (
+        Math.min(l1.price, l3.price) - l2.price >= headEdge
+        && Math.abs(l1.price - l3.price) <= shoulderTolerance
+        && m1.price - Math.max(l1.price, l2.price) >= minTroughDepth
+        && m2.price - Math.max(l2.price, l3.price) >= minTroughDepth
+        && l3.index - l1.index >= minSeparation * 2
+        && recentEnough
+        && !playedOut
+        && !closeBeyondSince(l2.price, l3.index, 'down', atr * 0.15)
+      ) {
+        events.push({
+          kind: 'head-shoulders-bottom',
+          index: l3.index,
+          label: '头肩底',
+          color: '#4ade80',
+          position: 'belowBar',
+          shape: 'square',
+          priority: 6,
+          size: 0.66,
+          direction: 'up'
+        });
+        const span = Math.max(1, m2.index - m1.index);
+        const slope = (m2.price - m1.price) / span;
+        necklines.push({
+          kind: 'hs-bottom',
+          startIndex: m1.index,
+          startValue: m1.price,
+          endValue: m2.price + slope * (latestIndex - m2.index),
+          label: '头肩底颈线',
+          color: '#4ade80'
+        });
+      }
+    }
+  }
+
+  return { events, necklines };
 }
 
 function strictWedgeEvents(
@@ -3181,6 +3273,7 @@ function buildMultiTimeframeAnalysis(params: {
     candles,
     paCandles,
     timeframe,
+    subdaily,
     volumeSupported,
     priceDigits,
     tickSize,
@@ -3209,7 +3302,9 @@ function buildMultiTimeframeAnalysis(params: {
   // Indicators
   const vwapDistancePct = sessionVwap && sessionVwap > 0 ? ((close - sessionVwap) / sessionVwap) * 100 : null;
   const vwapDistanceAtr = sessionVwap && detailAtr > 0 ? (close - sessionVwap) / detailAtr : null;
-  const volumeRatio = volumeSupported ? computeVolumeRatio(paCandles, 5, 20) : null;
+  const intradayClassicEligible = volumeSupported && subdaily && timeframeConfigs[timeframe].durationMs <= 30 * 60_000;
+  const sessionVolumeRatio = intradayClassicEligible ? computeSessionVolumeRatio(paCandles) : null;
+  const volumeRatio = sessionVolumeRatio ?? (volumeSupported ? computeVolumeRatio(paCandles, 5, 20) : null);
   const rsi14 = computeWilderRsi(paCandles, 14);
   const atrPct = close > 0 ? (detailAtr / close) * 100 : null;
   const emaDistAtr = latestEma20 && detailAtr > 0 ? (close - latestEma20) / detailAtr : 0;
@@ -3312,18 +3407,19 @@ function buildMultiTimeframeAnalysis(params: {
   } else if (isSubminuteTimeframe(timeframe)) {
     ltfTriggerText = '秒级微观观察：仅关注高周期关键位反应';
   } else if (localSwing.direction === 'up') {
-    ltfTriggerText = Math.abs(emaDistAtr) <= 0.7 ? '回踩 EMA20 观察企稳' : '多头推进中，等待回调 H1/H2';
+    ltfTriggerText = Math.abs(emaDistAtr) <= 0.7 ? '回踩 EMA20 观察企稳' : '多头推进中，等待回调企稳或双底结构';
   } else if (localSwing.direction === 'down') {
-    ltfTriggerText = Math.abs(emaDistAtr) <= 0.7 ? '反抽 EMA20 观察受阻' : '空头推进中，等待反抽 L1/L2';
+    ltfTriggerText = Math.abs(emaDistAtr) <= 0.7 ? '反抽 EMA20 观察受阻' : '空头推进中，等待反抽受阻或双顶结构';
   }
 
   if (volumeRatio !== null) {
+    const volumeBasis = sessionVolumeRatio !== null ? '今日同时段量能比' : '近 5 根均量/前段均量';
     if (volumeRatio >= 1.65 && ltfScore > 0) {
       ltfScore += 8;
-      evidence.push(`近 5 根均量约为前段 ${volumeRatio.toFixed(2)}x，放量确认上攻`);
+      evidence.push(`${volumeBasis} ${volumeRatio.toFixed(2)}x，放量确认上攻`);
     } else if (volumeRatio >= 1.65 && ltfScore < 0) {
       ltfScore -= 8;
-      risks.push(`下跌伴随 ${volumeRatio.toFixed(2)}x 放量，抛压偏重`);
+      risks.push(`下跌伴随放量（${volumeBasis} ${volumeRatio.toFixed(2)}x），抛压偏重`);
     } else if (volumeRatio < 0.62 && (srLevels.breakout || srLevels.breakdown)) {
       risks.push(`突破过程量能比仅 ${volumeRatio.toFixed(2)}x，需防缩量假突破`);
     }
@@ -3442,6 +3538,35 @@ function buildMultiTimeframeAnalysis(params: {
 
 function subminuteCheck(timeframe: Timeframe): boolean {
   return isSubminuteTimeframe(timeframe);
+}
+
+// Classic 量比: today's cumulative volume per elapsed bar versus the same elapsed
+// window averaged over prior sessions. Counting bars instead of wall-clock minutes
+// absorbs lunch breaks and session gaps naturally. Requires >=2 comparable prior
+// sessions, otherwise null so callers can fall back to the bar-average ratio.
+function computeSessionVolumeRatio(candles: Candle[], maxPriorSessions = 5): number | null {
+  if (candles.length < 30) return null;
+  const sessions = new Map<number, number[]>();
+  for (const candle of candles) {
+    if (!(candle.volume > 0) || !(candle.date > 0)) continue;
+    const list = sessions.get(candle.date) ?? [];
+    list.push(candle.volume);
+    sessions.set(candle.date, list);
+  }
+  const keys = [...sessions.keys()].sort((left, right) => left - right);
+  if (keys.length < 3) return null;
+  const today = sessions.get(keys.at(-1)!)!;
+  const elapsedBars = today.length;
+  if (elapsedBars < 3) return null;
+  const todayCumulative = today.reduce((sum, volume) => sum + volume, 0);
+  const priorKeys = keys.slice(-1 - maxPriorSessions, -1);
+  const priorCumulatives = priorKeys
+    .map((key) => sessions.get(key)!)
+    .filter((volumes) => volumes.length >= elapsedBars)
+    .map((volumes) => volumes.slice(0, elapsedBars).reduce((sum, volume) => sum + volume, 0));
+  if (priorCumulatives.length < 2) return null;
+  const averagePrior = priorCumulatives.reduce((sum, value) => sum + value, 0) / priorCumulatives.length;
+  return averagePrior > 0 ? todayCumulative / averagePrior : null;
 }
 
 function computeVolumeRatio(candles: Candle[], recent: number, baseline: number): number | null {

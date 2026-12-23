@@ -17,6 +17,9 @@ pub const QUOTE_WS_URL: &str = "wss://webapi-quote.futunn.com/ws";
 // of missing K-line data.
 const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(750);
 const MAX_RATE_LIMIT_RETRIES: u32 = 4;
+// reqwest has no default timeout: a stalled connection would otherwise hang the
+// serialized request pipeline and freeze every downstream refresh state forever.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Clone)]
 pub struct FutuClient {
@@ -71,6 +74,7 @@ impl FutuClient {
         } else {
             builder.query(query)
         };
+        let builder = builder.timeout(REQUEST_TIMEOUT);
         let response = builder
             .send()
             .await

@@ -75,6 +75,11 @@ export function loadOrderBook(inputSymbol: string): Promise<OrderBookSnapshot> {
   return invoke<OrderBookSnapshot>('load_order_book', { inputSymbol });
 }
 
+export function fetchRtTicks(inputSymbol: string): Promise<import('./types').RtTick[]> {
+  requireTauri();
+  return invoke<import('./types').RtTick[]>('load_rt_ticks', { inputSymbol });
+}
+
 export function loadSectorFlows(dimension: SectorDimension, force = false): Promise<SectorFlowResponse> {
   requireTauri();
   return invoke<SectorFlowResponse>('load_sector_flows', { dimension, force });
