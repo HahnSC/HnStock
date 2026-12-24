@@ -127,7 +127,7 @@
       mcpServers: {
         hnstockview: {
           command: 'python3',
-          args: ['/Users/hahndev/HnStockView/scripts/hnstockview_mcp.py']
+          args: ['<REPO_DIR>/scripts/hnstockview_mcp.py']
         }
       }
     },
@@ -140,10 +140,10 @@
     'http://127.0.0.1:60356',
     '',
     '# 项目级 Skill 路径',
-    '/Users/hahndev/HnStockView/.agents/skills/hnstockview-data/SKILL.md',
+    '<REPO_DIR>/.agents/skills/hnstockview-data/SKILL.md',
     '',
     '# 全局安装 Skill（可选）',
-    'ln -sfn /Users/hahndev/HnStockView/.agents/skills/hnstockview-data ~/.agents/skills/hnstockview-data'
+    'ln -sfn <REPO_DIR>/.agents/skills/hnstockview-data ~/.agents/skills/hnstockview-data'
   ].join('\n');
 
   async function copySnippet(kind: 'mcp' | 'skill', text: string): Promise<void> {
