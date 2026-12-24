@@ -19,9 +19,21 @@
     type Time,
     type UTCTimestamp
   } from 'lightweight-charts';
-  import { formatAmount, formatPrice, formatTime } from '../format';
+  import { formatAmount, formatPercent, formatPrice, formatTime } from '../format';
+  import {
+    DEFAULT_CANDLE_SCHEME_ID,
+    getCandleColorScheme,
+    type CandleColorSchemeId
+  } from '../candleThemes';
+  import {
+    buildCvdSeries,
+    buildVolumeProfile,
+    DEFAULT_RIGHT_OVERLAY_MODE,
+    type CvdSummary,
+    type RightOverlayMode
+  } from '../orderflowIndicators';
   import { isForexSymbol, tradingDateKey } from '../market';
-  import type { Candle, ChartMarker, ChartOverlayLine, ChartOverlayPoint, OrderBookSnapshot } from '../types';
+  import type { Candle, ChartMarker, ChartOverlayLine, ChartOverlayPoint, OrderBookSnapshot, OrderflowSnapshot } from '../types';
 
   export let candles: Candle[] = [];
   export let intraday = false;
@@ -45,6 +57,10 @@
   // Last traded price from realtime quote pushes: ticks the stats line and the
   // right-edge quote badge between candle updates. Null falls back to candle close.
   export let livePrice: number | null = null;
+  export let colorScheme: CandleColorSchemeId = DEFAULT_CANDLE_SCHEME_ID;
+  export let rightOverlayMode: RightOverlayMode = DEFAULT_RIGHT_OVERLAY_MODE;
+  export let showCvd = true;
+  export let orderflow: OrderflowSnapshot | null = null;
 
   const viewScaleOptions = [
     { label: 'x0.5', value: 0.5 },
@@ -81,12 +97,32 @@
     x: number;
     y: number;
   };
+  interface VolumeProfileBarGeometry {
+    index: number;
+    top: number;
+    height: number;
+    right: number;
+    upWidth: number;
+    downWidth: number;
+    totalWidth: number;
+    isPoc: boolean;
+    inValueArea: boolean;
+    priceLow: number;
+    priceHigh: number;
+    totalVolume: number;
+  }
+  interface VolumeProfilePocGeometry {
+    y: number;
+    plotRight: number;
+    price: number;
+  }
 
   let container: HTMLDivElement;
   let chart: IChartApi | undefined;
   let candleSeries: ISeriesApi<'Candlestick'> | undefined;
   let volumeSeries: ISeriesApi<'Histogram'> | undefined;
   let volumeAverageSeries: ISeriesApi<'Line'> | undefined;
+  let cvdSeries: ISeriesApi<'Line'> | undefined;
   let markerPlugin: MarkerPlugin | undefined;
   let overlaySeries = new Map<string, ISeriesApi<'Line'>>();
   let resizeObserver: ResizeObserver | undefined;
@@ -98,6 +134,9 @@
   let bidBookGeometry: BookGeometry | null = null;
   let lineTagGeometries: LineTagGeometry[] = [];
   let askBookGeometry: BookGeometry | null = null;
+  let vpBarGeometries: VolumeProfileBarGeometry[] = [];
+  let vpPocGeometry: VolumeProfilePocGeometry | null = null;
+  let cvdSummary: CvdSummary | null = null;
   let bookLayoutFrame = 0;
   let showVolumeAverage = false;
   let sessionOpenPriceLine: IPriceLine | undefined;
@@ -113,6 +152,7 @@
   let bookScaleAt = 0;
   let bookScaleKey = '';
 
+  $: activeColors = getCandleColorScheme(colorScheme);
   $: latestCandle = candles.at(-1) ?? null;
   $: bidDepthVolume = aggregateBookVolume(orderBook?.bids ?? []);
   $: askDepthVolume = aggregateBookVolume(orderBook?.asks ?? []);
@@ -134,6 +174,9 @@
   $: if (chart && countdownText !== undefined) {
     scheduleBookLayout();
   }
+  $: if (chart && rightOverlayMode !== undefined) {
+    scheduleBookLayout();
+  }
   $: if (viewScaleKey !== loadedViewScaleKey) {
     loadedViewScaleKey = viewScaleKey;
     viewScale = readPersistedViewScale(viewScaleKey);
@@ -144,6 +187,12 @@
   }
   $: if (chart && candleSeries) {
     candleSeries.applyOptions({
+      upColor: activeColors.up,
+      downColor: activeColors.down,
+      borderUpColor: activeColors.borderUp,
+      borderDownColor: activeColors.borderDown,
+      wickUpColor: activeColors.wickUp,
+      wickDownColor: activeColors.wickDown,
       priceFormat: { type: 'price', precision: priceDigits, minMove: 10 ** -priceDigits },
       lastValueVisible: !intraday
     });
@@ -218,12 +267,12 @@
     });
 
     candleSeries = chart.addSeries(CandlestickSeries, {
-      upColor: '#ef4444',
-      downColor: '#22c55e',
-      borderUpColor: '#ef4444',
-      borderDownColor: '#22c55e',
-      wickUpColor: '#f87171',
-      wickDownColor: '#4ade80',
+      upColor: activeColors.up,
+      downColor: activeColors.down,
+      borderUpColor: activeColors.borderUp,
+      borderDownColor: activeColors.borderDown,
+      wickUpColor: activeColors.wickUp,
+      wickDownColor: activeColors.wickDown,
       priceFormat: { type: 'price', precision: priceDigits, minMove: 10 ** -priceDigits },
       lastValueVisible: !intraday,
       autoscaleInfoProvider: (base: () => AutoscaleInfo | null) => provideAutoscale(base)
@@ -241,9 +290,21 @@
       lastValueVisible: false,
       crosshairMarkerVisible: false
     });
+    cvdSeries = chart.addSeries(LineSeries, {
+      color: '#f59e0b',
+      lineWidth: 2,
+      priceScaleId: 'cvd',
+      priceLineVisible: false,
+      lastValueVisible: false,
+      crosshairMarkerVisible: false
+    });
     markerPlugin = createSeriesMarkers(candleSeries, []) as MarkerPlugin;
     chart.priceScale('').applyOptions({
       scaleMargins: volumeScaleMargins()
+    });
+    chart.priceScale('cvd').applyOptions({
+      visible: false,
+      scaleMargins: { top: 0.81, bottom: 0.01 }
     });
 
     resizeObserver = new ResizeObserver(() => {
@@ -275,7 +336,7 @@
     chart?.remove();
   });
 
-  $: if (candleSeries && volumeSeries && (candles || overlays || markers)) {
+  $: if (candleSeries && volumeSeries && (candles || overlays || markers || colorScheme || showCvd !== undefined)) {
     updateSeries();
   }
 
@@ -285,11 +346,15 @@
       candleSeries.setData([]);
       volumeSeries.setData([]);
       volumeAverageSeries?.setData([]);
+      cvdSeries?.setData([]);
+      cvdSummary = null;
       for (const series of overlaySeries.values()) series.setData([]);
       markerPlugin?.setMarkers([]);
       latestQuoteY = null;
       bidBookGeometry = null;
       askBookGeometry = null;
+      vpBarGeometries = [];
+      vpPocGeometry = null;
       lastDataLength = 0;
       lastTailTimeKey = 0;
       lastHeadTimeKey = 0;
@@ -299,7 +364,7 @@
       return;
     }
 
-    const candleKey = `${candleDataFingerprint(candles)}|${showVolume ? 1 : 0}|${multiDayVolume ? 1 : 0}|${intraday ? 1 : 0}`;
+    const candleKey = `${candleDataFingerprint(candles)}|${showVolume ? 1 : 0}|${multiDayVolume ? 1 : 0}|${intraday ? 1 : 0}|${colorScheme}|${showCvd ? 1 : 0}`;
     const candlesChanged = candleKey !== appliedCandleKey;
     const rawVisibleRange = candlesChanged ? chart.timeScale().getVisibleLogicalRange() : null;
     const appendedCount = lastTailTimeKey > 0 ? countNewTailCandles(candles, lastTailTimeKey) : 0;
@@ -338,6 +403,21 @@
       const averageData = showVolume && intraday && multiDayVolume ? buildPreviousDayVolumeAverage(candles) : [];
       volumeAverageSeries?.setData(averageData);
       showVolumeAverage = averageData.length > 1;
+      if (showVolume && showCvd) {
+        const computedCvd = buildCvdSeries(candles, intraday, candleDateKey);
+        cvdSummary = computedCvd;
+        cvdSeries?.setData(
+          computedCvd
+            ? computedCvd.points.map((point, index) => ({
+                time: chartTime(candles[index]!),
+                value: point.cvd
+              }))
+            : []
+        );
+      } else {
+        cvdSummary = null;
+        cvdSeries?.setData([]);
+      }
       updateVisibleRange(wasFollowingLatest, visibleRange);
       appliedCandleKey = candleKey;
       lastDataLength = candles.length;
@@ -483,15 +563,14 @@
 
   function volumeColor(item: Candle, dayOrder: number[], latestDay: number | undefined): string {
     const bullish = item.close >= item.open;
+    const rgb = bullish ? activeColors.upRgb : activeColors.downRgb;
     if (!intraday || !multiDayVolume || latestDay === undefined) {
-      return bullish ? 'rgba(239, 68, 68, 0.45)' : 'rgba(34, 197, 94, 0.45)';
+      return `rgba(${rgb}, 0.45)`;
     }
     const day = candleDateKey(item);
     const distance = Math.max(0, dayOrder.length - 1 - dayOrder.indexOf(day));
     const alpha = day === latestDay ? 0.5 : Math.max(0.1, 0.28 - distance * 0.045);
-    return bullish
-      ? `rgba(239, 68, 68, ${alpha.toFixed(2)})`
-      : `rgba(34, 197, 94, ${alpha.toFixed(2)})`;
+    return `rgba(${rgb}, ${alpha.toFixed(2)})`;
   }
 
   function buildPreviousDayVolumeAverage(items: Candle[]): Array<{ time: ChartTime; value: number }> {
@@ -552,6 +631,12 @@
     updateSessionReferenceTagLayout();
     updateLatestQuoteLayout();
     updateLineTagLayout();
+    updateVolumeProfileLayout();
+    if (rightOverlayMode !== 'orderbook') {
+      bidBookGeometry = null;
+      askBookGeometry = null;
+      return;
+    }
     const bid = orderBook?.bids?.[0] ?? null;
     const ask = orderBook?.asks?.[0] ?? null;
     if (!intraday || !candles.length || (!bid && !ask)) {
@@ -622,6 +707,88 @@
     };
     bidBookGeometry = bid ? geometryFor(bid.price, bidDepthVolume, 'down', x) : null;
     askBookGeometry = ask ? geometryFor(ask.price, askDepthVolume, 'up', x + columnWidth + columnGap) : null;
+  }
+
+  function updateVolumeProfileLayout() {
+    if (!chart || !candleSeries || !container || rightOverlayMode !== 'volume-profile' || !showVolume || !candles.length) {
+      vpBarGeometries = [];
+      vpPocGeometry = null;
+      return;
+    }
+    const visibleRange = chart.timeScale().getVisibleLogicalRange();
+    const paneWidth = chart.timeScale().width();
+    const shellWidth = container.clientWidth;
+    const priceAxisWidth = Math.max(0, Math.ceil(chart.priceScale('right').width() || 0));
+    const plotRight = Math.max(1, Math.min(paneWidth, shellWidth - priceAxisWidth));
+    if (!visibleRange || paneWidth <= 0 || shellWidth <= 0) {
+      vpBarGeometries = [];
+      vpPocGeometry = null;
+      return;
+    }
+    const fromIdx = Math.max(0, Math.floor(visibleRange.from));
+    const toIdx = Math.min(candles.length - 1, Math.ceil(visibleRange.to));
+    if (toIdx < fromIdx) {
+      vpBarGeometries = [];
+      vpPocGeometry = null;
+      return;
+    }
+    const visibleSlice = candles.slice(fromIdx, toIdx + 1);
+    const profile = buildVolumeProfile(visibleSlice, 26);
+    if (!profile) {
+      vpBarGeometries = [];
+      vpPocGeometry = null;
+      return;
+    }
+    const maxWidth = Math.min(108, Math.max(48, plotRight * 0.135));
+    const rightOffset = Math.max(0, shellWidth - plotRight);
+    const bars: VolumeProfileBarGeometry[] = [];
+    let pocGeom: VolumeProfilePocGeometry | null = null;
+    const maxY = showVolume ? height * 0.78 : height - 6;
+
+    for (const bucket of profile.buckets) {
+      if (!(bucket.totalVolume > 0)) continue;
+      const yTopRaw = candleSeries.priceToCoordinate(bucket.priceHigh);
+      const yBottomRaw = candleSeries.priceToCoordinate(bucket.priceLow);
+      if (
+        yTopRaw === null || yTopRaw === undefined || !Number.isFinite(yTopRaw)
+        || yBottomRaw === null || yBottomRaw === undefined || !Number.isFinite(yBottomRaw)
+      ) {
+        continue;
+      }
+      const top = Math.min(yTopRaw, yBottomRaw);
+      const bottom = Math.max(yTopRaw, yBottomRaw);
+      if (bottom < 4 || top > maxY) continue;
+      const clampedTop = Math.max(4, top);
+      const clampedBottom = Math.min(maxY, bottom);
+      const barHeight = Math.max(2, clampedBottom - clampedTop - 1);
+      const totalWidth = Math.max(3, (bucket.totalVolume / profile.maxBucketVolume) * maxWidth);
+      const upWidth = totalWidth * (bucket.upVolume / bucket.totalVolume);
+      const downWidth = Math.max(0, totalWidth - upWidth);
+      bars.push({
+        index: bucket.index,
+        top: clampedTop,
+        height: barHeight,
+        right: rightOffset + 2,
+        upWidth,
+        downWidth,
+        totalWidth,
+        isPoc: bucket.isPoc,
+        inValueArea: bucket.inValueArea,
+        priceLow: bucket.priceLow,
+        priceHigh: bucket.priceHigh,
+        totalVolume: bucket.totalVolume
+      });
+      if (bucket.isPoc) {
+        const pocY = (clampedTop + clampedBottom) / 2;
+        pocGeom = {
+          y: pocY,
+          plotRight,
+          price: profile.pocPrice
+        };
+      }
+    }
+    vpBarGeometries = bars;
+    vpPocGeometry = pocGeom;
   }
 
   // Right-edge meaning tags: horizontal overlay rays (昨高/昨低/HTF 前高前低/Fib 等)
@@ -1083,7 +1250,10 @@
   }
 </script>
 
-<div class="chart-shell" style={`height:${height}px`}>
+<div
+  class="chart-shell"
+  style={`height:${height}px;--candle-text-up:${activeColors.textUp};--candle-text-down:${activeColors.textDown};--candle-border-up:rgba(${activeColors.upRgb}, 0.36);--candle-border-down:rgba(${activeColors.downRgb}, 0.36);--candle-badge-up:${activeColors.badgeTextUp};--candle-badge-down:${activeColors.badgeTextDown};--vp-up-rgb:${activeColors.upRgb};--vp-down-rgb:${activeColors.downRgb}`}
+>
   <div bind:this={container} class="chart"></div>
   {#if sessionStats}
     <div class="chart-stats">
@@ -1099,9 +1269,30 @@
       <em class="chart-stats-ref">开 {formatChartPrice(sessionStats.open)}{sessionStats.previousClose !== null ? ` · 昨收 ${formatChartPrice(sessionStats.previousClose)}` : ''}</em>
     </div>
   {/if}
-  {#if showVolumeAverage}
-    <div class="volume-average-legend" title="蓝色虚线：可取得历史样本中，前几日同一时钟时间的平均成交量">
-      <i></i>前几日同时段均量
+  {#if showVolumeAverage || (showCvd && cvdSummary)}
+    <div class="bottom-legends">
+      {#if showVolumeAverage}
+        <div class="volume-average-legend" title="蓝色虚线：可取得历史样本中，前几日同一时钟时间的平均成交量">
+          <i></i>前几日同时段均量
+        </div>
+      {/if}
+      {#if showCvd && cvdSummary}
+        <div
+          class="cvd-legend"
+          class:bull={cvdSummary.state === 'bullish' || cvdSummary.state === 'bull-div'}
+          class:bear={cvdSummary.state === 'bearish' || cvdSummary.state === 'bear-div'}
+          class:div={cvdSummary.state === 'bull-div' || cvdSummary.state === 'bear-div'}
+          title="琥珀色折线：按收盘位置与成交量累计的量价净差 CVD；用于判断资金推升持续性与量价背离"
+        >
+          <i></i>
+          <span>CVD {cvdSummary.label}</span>
+          {#if intraday && orderflow && orderflow.tick_count > 0}
+            <em>
+              主动买 {formatPercent(orderflow.active_buy_ratio, 0)} · 净额 {orderflow.net_amount >= 0 ? '+' : ''}{formatCompactAmount(orderflow.net_amount)}
+            </em>
+          {/if}
+        </div>
+      {/if}
     </div>
   {/if}
   {#if intraday && latestQuoteY !== null && latestCandle}
@@ -1146,6 +1337,31 @@
       style={`left:${tag.x}px;top:${tag.y}px;background:${tag.color};color:${tag.textColor};--tag-bg:${tag.color}`}
     >
       {tag.text}
+    </div>
+  {/each}
+  {#if vpPocGeometry}
+    <div
+      class="vp-poc-line"
+      style={`top:${vpPocGeometry.y}px;width:${vpPocGeometry.plotRight}px`}
+    ></div>
+    <div
+      class="vp-poc-tag"
+      style={`top:${vpPocGeometry.y}px;left:${Math.max(4, vpPocGeometry.plotRight - 2)}px`}
+      title={`可见区间最大成交密集成交价位 POC ${formatChartPrice(vpPocGeometry.price)}`}
+    >
+      POC {formatChartPrice(vpPocGeometry.price)}
+    </div>
+  {/if}
+  {#each vpBarGeometries as bar (bar.index)}
+    <div
+      class="vp-bar"
+      class:poc={bar.isPoc}
+      class:va={bar.inValueArea}
+      style={`top:${bar.top}px;right:${bar.right}px;height:${bar.height}px;width:${bar.totalWidth}px`}
+      title={`价位 ${formatChartPrice(bar.priceLow)}~${formatChartPrice(bar.priceHigh)} · 成交量 ${formatCompactAmount(bar.totalVolume)}${bar.isPoc ? ' (POC)' : ''}`}
+    >
+      <span class="vp-seg down" style={`width:${bar.downWidth}px`}></span>
+      <span class="vp-seg up" style={`width:${bar.upWidth}px`}></span>
     </div>
   {/each}
   {#if bidBookGeometry && bestBid}
@@ -1228,34 +1444,133 @@
   }
 
   .chart-stats strong.positive {
-    color: #f87171;
+    color: var(--candle-text-up, #f87171);
   }
 
   .chart-stats strong.negative {
-    color: #4ade80;
+    color: var(--candle-text-down, #4ade80);
   }
 
-  .volume-average-legend {
+  .bottom-legends {
     position: absolute;
     z-index: 3;
     bottom: 28px;
     left: 10px;
     display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+    pointer-events: none;
+  }
+
+  .volume-average-legend,
+  .cvd-legend {
+    display: flex;
     gap: 5px;
     align-items: center;
-    padding: 3px 6px;
+    padding: 3px 7px;
     border-radius: 6px;
-    color: #7dd3fc;
-    background: rgba(10, 15, 20, 0.62);
+    background: rgba(10, 15, 20, 0.7);
     font-size: 10px;
     line-height: 1.2;
     pointer-events: auto;
   }
 
+  .volume-average-legend {
+    color: #7dd3fc;
+  }
+
   .volume-average-legend i {
     display: inline-block;
-    width: 18px;
+    width: 16px;
     border-top: 2px dotted #38bdf8;
+  }
+
+  .cvd-legend {
+    color: #fbbf24;
+    border: 1px solid rgba(245, 158, 11, 0.22);
+  }
+
+  .cvd-legend i {
+    display: inline-block;
+    width: 14px;
+    border-top: 2px solid #f59e0b;
+  }
+
+  .cvd-legend.bull {
+    border-color: var(--candle-border-up, rgba(239, 68, 68, 0.36));
+  }
+
+  .cvd-legend.bear {
+    border-color: var(--candle-border-down, rgba(34, 197, 94, 0.36));
+  }
+
+  .cvd-legend.div span {
+    color: #fde68a;
+    font-weight: 700;
+  }
+
+  .cvd-legend em {
+    color: #cbd5e1;
+    font-style: normal;
+  }
+
+  .vp-bar {
+    position: absolute;
+    z-index: 2;
+    display: flex;
+    justify-content: flex-end;
+    overflow: hidden;
+    border-radius: 2px 0 0 2px;
+    pointer-events: auto;
+    opacity: 0.42;
+  }
+
+  .vp-bar.va {
+    opacity: 0.68;
+  }
+
+  .vp-bar.poc {
+    opacity: 0.92;
+    outline: 1px solid rgba(251, 191, 36, 0.8);
+  }
+
+  .vp-seg {
+    display: block;
+    height: 100%;
+  }
+
+  .vp-seg.up {
+    background: rgba(var(--vp-up-rgb, 239, 68, 68), 0.72);
+  }
+
+  .vp-seg.down {
+    background: rgba(var(--vp-down-rgb, 34, 197, 94), 0.72);
+  }
+
+  .vp-poc-line {
+    position: absolute;
+    z-index: 2;
+    left: 0;
+    height: 0;
+    border-top: 1px dashed rgba(251, 191, 36, 0.55);
+    pointer-events: none;
+  }
+
+  .vp-poc-tag {
+    position: absolute;
+    z-index: 4;
+    transform: translate(-100%, -50%);
+    padding: 1px 5px;
+    border-radius: 3px;
+    border: 1px solid rgba(251, 191, 36, 0.65);
+    background: rgba(15, 23, 32, 0.88);
+    color: #fde68a;
+    font-size: 9px;
+    font-weight: 700;
+    line-height: 1.3;
+    white-space: nowrap;
+    pointer-events: auto;
   }
 
   .latest-quote-badge {
@@ -1288,19 +1603,19 @@
   }
 
   .latest-quote-badge.positive {
-    border-color: rgba(239, 68, 68, 0.36);
+    border-color: var(--candle-border-up, rgba(239, 68, 68, 0.36));
   }
 
   .latest-quote-badge.positive strong {
-    color: #ff8f8f;
+    color: var(--candle-badge-up, #ff8f8f);
   }
 
   .latest-quote-badge.negative {
-    border-color: rgba(34, 197, 94, 0.36);
+    border-color: var(--candle-border-down, rgba(34, 197, 94, 0.36));
   }
 
   .latest-quote-badge.negative strong {
-    color: #70e39b;
+    color: var(--candle-badge-down, #70e39b);
   }
 
   .view-scale-control {

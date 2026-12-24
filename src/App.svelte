@@ -4,6 +4,21 @@
   import PriceActionHelp from './lib/components/PriceActionHelp.svelte';
   import SectorFlowLines from './lib/components/SectorFlowLines.svelte';
   import {
+    CANDLE_COLOR_SCHEMES,
+    CANDLE_SCHEME_STORAGE_KEY,
+    DEFAULT_CANDLE_SCHEME_ID,
+    isCandleColorSchemeId,
+    type CandleColorSchemeId
+  } from './lib/candleThemes';
+  import {
+    DEFAULT_RIGHT_OVERLAY_MODE,
+    isRightOverlayMode,
+    RIGHT_OVERLAY_OPTIONS,
+    RIGHT_OVERLAY_STORAGE_KEY,
+    SHOW_CVD_STORAGE_KEY,
+    type RightOverlayMode
+  } from './lib/orderflowIndicators';
+  import {
     beginOauth,
     clearAuth,
     getAuthStatus,
@@ -78,6 +93,38 @@
   const initialTimeframe: Timeframe = isTimeframe(storedTimeframe) ? storedTimeframe : '5m';
   const storedPaAnchor = readStorage(PA_ANCHOR_STORAGE_KEY);
   let paAnchorMode: PaAnchorMode = isPaAnchorMode(storedPaAnchor) ? storedPaAnchor : 'auto';
+  const storedCandleScheme = readStorage(CANDLE_SCHEME_STORAGE_KEY);
+  let candleColorScheme: CandleColorSchemeId = isCandleColorSchemeId(storedCandleScheme)
+    ? storedCandleScheme
+    : DEFAULT_CANDLE_SCHEME_ID;
+  const storedRightOverlay = readStorage(RIGHT_OVERLAY_STORAGE_KEY);
+  let rightOverlayMode: RightOverlayMode = isRightOverlayMode(storedRightOverlay)
+    ? storedRightOverlay
+    : DEFAULT_RIGHT_OVERLAY_MODE;
+  const storedShowCvd = readStorage(SHOW_CVD_STORAGE_KEY);
+  let showCvd = storedShowCvd === '' ? true : storedShowCvd === '1';
+  let showSettingsMenu = false;
+
+  function selectCandleColorScheme(id: CandleColorSchemeId): void {
+    candleColorScheme = id;
+    writeStorage(CANDLE_SCHEME_STORAGE_KEY, id);
+  }
+
+  function selectRightOverlayMode(mode: RightOverlayMode): void {
+    rightOverlayMode = mode;
+    writeStorage(RIGHT_OVERLAY_STORAGE_KEY, mode);
+  }
+
+  function toggleShowCvd(): void {
+    showCvd = !showCvd;
+    writeStorage(SHOW_CVD_STORAGE_KEY, showCvd ? '1' : '0');
+  }
+
+  function handleWindowKeydown(event: KeyboardEvent): void {
+    if (event.key === 'Escape' && showSettingsMenu) {
+      showSettingsMenu = false;
+    }
+  }
   let longTermChartView: 'daily' | 'monthly' = readStorage(LONGTERM_VIEW_STORAGE_KEY) === 'monthly' ? 'monthly' : 'daily';
   let vwapSupportedForSelected = true;
   let symbol = readStorage(SYMBOL_STORAGE_KEY) || '588170';
@@ -1613,6 +1660,8 @@
   }
 </script>
 
+<svelte:window on:keydown={handleWindowKeydown} />
+
 <main>
   <header class="topbar">
     <div>
@@ -1630,6 +1679,104 @@
         </button>
       {/if}
       <button class="ghost" on:click={() => (showManualToken = !showManualToken)}>手动 Token</button>
+      <div class="settings-anchor">
+        <button
+          class="ghost settings-trigger"
+          class:active={showSettingsMenu}
+          aria-expanded={showSettingsMenu}
+          aria-haspopup="dialog"
+          on:click={() => (showSettingsMenu = !showSettingsMenu)}
+        >
+          设置
+        </button>
+        {#if showSettingsMenu}
+          <button
+            type="button"
+            class="settings-backdrop"
+            aria-label="关闭设置菜单"
+            on:click={() => (showSettingsMenu = false)}
+          ></button>
+          <div class="settings-popover" role="dialog" aria-label="设置">
+            <div class="settings-popover-header">
+              <strong>设置</strong>
+              <button
+                type="button"
+                class="ghost settings-close"
+                aria-label="关闭"
+                on:click={() => (showSettingsMenu = false)}
+              >
+                ×
+              </button>
+            </div>
+            <div class="settings-section">
+              <div class="settings-section-title">K 线颜色标识</div>
+              <div class="candle-scheme-grid" role="radiogroup" aria-label="K 线颜色标识">
+                {#each CANDLE_COLOR_SCHEMES as scheme (scheme.id)}
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={candleColorScheme === scheme.id}
+                    class="candle-scheme-card"
+                    class:selected={candleColorScheme === scheme.id}
+                    on:click={() => selectCandleColorScheme(scheme.id)}
+                  >
+                    <span class="candle-preview" aria-hidden="true">
+                      <span class="mini-candle">
+                        <i class="mini-wick" style={`background:${scheme.wickUp}`}></i>
+                        <b class="mini-body" style={`background:${scheme.up};border-color:${scheme.borderUp}`}></b>
+                      </span>
+                      <span class="mini-candle down">
+                        <i class="mini-wick" style={`background:${scheme.wickDown}`}></i>
+                        <b class="mini-body" style={`background:${scheme.down};border-color:${scheme.borderDown}`}></b>
+                      </span>
+                    </span>
+                    <span class="candle-scheme-meta">
+                      <strong>{scheme.name}</strong>
+                      <em>{scheme.tag}</em>
+                    </span>
+                  </button>
+                {/each}
+              </div>
+            </div>
+            <div class="settings-section">
+              <div class="settings-section-title">右侧盘口 / 筹码叠加</div>
+              <div class="settings-mode-list" role="radiogroup" aria-label="右侧盘口 / 筹码叠加">
+                {#each RIGHT_OVERLAY_OPTIONS as option (option.id)}
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={rightOverlayMode === option.id}
+                    class="settings-mode-item"
+                    class:selected={rightOverlayMode === option.id}
+                    on:click={() => selectRightOverlayMode(option.id)}
+                  >
+                    <strong>{option.name}</strong>
+                    <span>{option.desc}</span>
+                  </button>
+                {/each}
+              </div>
+            </div>
+            <div class="settings-section">
+              <div class="settings-toggle-row">
+                <div>
+                  <strong>CVD 累计量价净差</strong>
+                  <span>在成交量区叠加趋势折线与背离提示</span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={showCvd}
+                  class="settings-switch"
+                  class:on={showCvd}
+                  on:click={toggleShowCvd}
+                >
+                  {showCvd ? '已开启' : '已关闭'}
+                </button>
+              </div>
+            </div>
+          </div>
+        {/if}
+      </div>
     </div>
   </header>
 
@@ -1751,9 +1898,13 @@
           secondsVisible={isSubminuteTimeframe(selectedTimeframe)}
           viewScaleKey={`${analysis.symbol}-${selectedTimeframe}`}
           livePrice={liveQuotePrice}
+          colorScheme={candleColorScheme}
+          rightOverlayMode={rightOverlayMode}
+          showCvd={showCvd}
+          orderflow={liveOrderflow}
           onNearLeftEdge={() => void loadEarlierTimeframeHistory()}
         />
-        {#if activeTimeframeConfig.subdaily}
+        {#if activeTimeframeConfig.subdaily && rightOverlayMode === 'orderbook'}
           {#if !orderBookSupported}
             <div class="book-inline-status">该市场不提供盘口 / 逐笔委托数据；K 线仍通过 WebSocket 实时更新。</div>
           {:else if orderBookError}
@@ -1888,6 +2039,27 @@
           <button type="button" class:active={overlayToggles['5m:session-open']} on:click={() => toggleOverlay('5m:session-open')}>开盘价</button>
           <button type="button" class:active={overlayToggles['5m:prev-close']} on:click={() => toggleOverlay('5m:prev-close')}>昨收价</button>
         </div>
+        <div class="overlay-control-row">
+          <span>筹码/量流</span>
+          {#each RIGHT_OVERLAY_OPTIONS as option (option.id)}
+            <button
+              type="button"
+              class:active={rightOverlayMode === option.id}
+              title={option.desc}
+              on:click={() => selectRightOverlayMode(option.id)}
+            >
+              {option.name}
+            </button>
+          {/each}
+          <button
+            type="button"
+            class:active={showCvd}
+            title="在成交量区叠加累计量价净差 CVD 曲线"
+            on:click={toggleShowCvd}
+          >
+            CVD
+          </button>
+        </div>
         <div class="subdued overlay-pending" class:overlay-pending-hidden={!timeframeOverlayPending}>PA 标注异步计算中，切换周期不会阻塞界面。</div>
       </aside>
     </div>
@@ -1926,6 +2098,9 @@
                 priceDigits={priceDigits}
                 symbol={analysis.symbol}
                 viewScaleKey={`${analysis.symbol}-quant-daily`}
+                colorScheme={candleColorScheme}
+                rightOverlayMode={rightOverlayMode === 'orderbook' ? 'off' : rightOverlayMode}
+                showCvd={showCvd}
               />
             {/key}
           {:else}
@@ -1955,6 +2130,9 @@
               priceDigits={priceDigits}
               symbol={analysis.symbol}
               viewScaleKey={`${analysis.symbol}-monthly-panel`}
+              colorScheme={candleColorScheme}
+              rightOverlayMode={rightOverlayMode === 'orderbook' ? 'off' : rightOverlayMode}
+              showCvd={showCvd}
             />
           {/key}
         {/if}
@@ -1995,6 +2173,22 @@
             <button type="button" class:active={overlayToggles['d:channel']} on:click={() => toggleOverlay('d:channel')}>通道</button>
             <button type="button" class:active={overlayToggles['d:fibonacci']} on:click={() => toggleOverlay('d:fibonacci')}>斐波那契</button>
             <button type="button" class:active={overlayToggles['d:pa']} on:click={() => toggleOverlay('d:pa')}>PA标注</button>
+            <button
+              type="button"
+              class:active={rightOverlayMode === 'volume-profile'}
+              title="可见区间分价成交量分布与 POC"
+              on:click={() => selectRightOverlayMode(rightOverlayMode === 'volume-profile' ? 'off' : 'volume-profile')}
+            >
+              筹码VP
+            </button>
+            <button
+              type="button"
+              class:active={showCvd}
+              title="在成交量区叠加累计量价净差 CVD 曲线"
+              on:click={toggleShowCvd}
+            >
+              CVD
+            </button>
             <PriceActionHelp />
           </div>
 
@@ -2050,6 +2244,22 @@
             <button type="button" class:active={overlayToggles['m:channel']} on:click={() => toggleOverlay('m:channel')}>通道</button>
             <button type="button" class:active={overlayToggles['m:fibonacci']} on:click={() => toggleOverlay('m:fibonacci')}>斐波那契</button>
             <button type="button" class:active={overlayToggles['m:pa']} on:click={() => toggleOverlay('m:pa')}>PA标注</button>
+            <button
+              type="button"
+              class:active={rightOverlayMode === 'volume-profile'}
+              title="可见区间分价成交量分布与 POC"
+              on:click={() => selectRightOverlayMode(rightOverlayMode === 'volume-profile' ? 'off' : 'volume-profile')}
+            >
+              筹码VP
+            </button>
+            <button
+              type="button"
+              class:active={showCvd}
+              title="在成交量区叠加累计量价净差 CVD 曲线"
+              on:click={toggleShowCvd}
+            >
+              CVD
+            </button>
             <PriceActionHelp />
           </div>
           <h4>证据</h4>
