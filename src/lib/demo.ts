@@ -878,6 +878,22 @@ function roundDigits(value: number, digits: number): number {
   return Math.round(value * scale) / scale;
 }
 
+export function createDemoMarketIndices(): import('./types').MarketIndicesResponse {
+  return {
+    generated_at: Date.now(),
+    source: '演示数据',
+    indices: [
+      { code: 's_sh000001', name: '上证指数', group: 'cn', price: 3574.93, change: -3.7, change_pct: -0.1, updated_at_text: null },
+      { code: 's_sh000688', name: '科创50', group: 'cn', price: 1247.58, change: 1.37, change_pct: 0.11, updated_at_text: null },
+      { code: 's_sz399006', name: '创业板指', group: 'cn', price: 2229.49, change: 2.17, change_pct: 0.1, updated_at_text: null },
+      { code: 'b_NKY', name: '日经225', group: 'jk', price: 60569.37, change: 372.96, change_pct: 0.62, updated_at_text: '12:56:40' },
+      { code: 'b_TOPIX', name: '东证指数', group: 'jk', price: 3915.45, change: 15.86, change_pct: 0.41, updated_at_text: '12:36:38' },
+      { code: 'b_KOSPI', name: 'KOSPI', group: 'jk', price: 5245.87, change: 22.43, change_pct: 0.43, updated_at_text: '12:56:40' },
+      { code: 'b_KOSDAQ', name: 'KOSDAQ', group: 'jk', price: 735.49, change: -5.04, change_pct: -0.68, updated_at_text: '12:56:40' }
+    ]
+  };
+}
+
 function round(value: number): number {
   return Math.round(value * 1000) / 1000;
 }

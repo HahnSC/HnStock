@@ -38,6 +38,7 @@
   export let candles: Candle[] = [];
   export let intraday = false;
   export let height = 330;
+  export let fillHeight = false;
   export let overlays: ChartOverlayLine[] = [];
   export let markers: ChartMarker[] = [];
   export let visibleBars = 0;
@@ -194,7 +195,8 @@
       wickUpColor: activeColors.wickUp,
       wickDownColor: activeColors.wickDown,
       priceFormat: { type: 'price', precision: priceDigits, minMove: 10 ** -priceDigits },
-      lastValueVisible: !intraday
+      lastValueVisible: !intraday,
+      priceLineVisible: !intraday
     });
     chart.applyOptions({
       rightPriceScale: {
@@ -230,10 +232,17 @@
     maybeTriggerLeftEdge();
   };
 
+  function currentChartHeight(): number {
+    if (fillHeight && container) {
+      return Math.max(160, Math.round(container.clientHeight || height));
+    }
+    return height;
+  }
+
   onMount(() => {
     chart = createChart(container, {
       width: container.clientWidth,
-      height,
+      height: currentChartHeight(),
       layout: {
         background: { type: ColorType.Solid, color: '#101418' },
         textColor: '#9aa7b2',
@@ -275,6 +284,7 @@
       wickDownColor: activeColors.wickDown,
       priceFormat: { type: 'price', precision: priceDigits, minMove: 10 ** -priceDigits },
       lastValueVisible: !intraday,
+      priceLineVisible: !intraday,
       autoscaleInfoProvider: (base: () => AutoscaleInfo | null) => provideAutoscale(base)
     });
     volumeSeries = chart.addSeries(HistogramSeries, {
@@ -309,7 +319,9 @@
 
     resizeObserver = new ResizeObserver(() => {
       if (chart && container) {
-        chart.applyOptions({ width: container.clientWidth, height });
+        const nextWidth = container.clientWidth;
+        const nextHeight = fillHeight ? Math.max(160, Math.round(container.clientHeight || height)) : height;
+        chart.applyOptions({ width: nextWidth, height: nextHeight });
         scheduleBookLayout();
       }
     });
@@ -475,6 +487,16 @@
         chart.timeScale().setVisibleLogicalRange(previousRange);
       }
       return;
+    }
+    if (needsInitialRange) {
+      chart.priceScale('right').applyOptions({ autoScale: true });
+      chart.applyOptions({
+        localization: {
+          locale: 'zh-CN',
+          timeFormatter: (time: number | string) => formatChartTime(time),
+          tickmarksPriceFormatter: (prices: number[]) => prices.map((price) => formatTickmarkPrice(price))
+        }
+      });
     }
     const geometry = scaledRangeGeometry();
     if (geometry.baseWidth > 2 && candles.length > geometry.baseWidth) {
@@ -683,7 +705,8 @@
 
     const currentMaxVolume = Math.max(1, bidDepthVolume, askDepthVolume);
     const scaleVolume = normalizedBookScale(currentMaxVolume, orderBook?.time_ms ?? Date.now());
-    const maxBarHeight = Math.min(58, Math.max(30, height * 0.11));
+    const chartHeight = currentChartHeight();
+    const maxBarHeight = Math.min(58, Math.max(30, chartHeight * 0.11));
     const heightFor = (volume: number) => Math.max(6, maxBarHeight * (volume / scaleVolume));
     const geometryFor = (
       price: number,
@@ -743,7 +766,8 @@
     const rightOffset = Math.max(0, shellWidth - plotRight);
     const bars: VolumeProfileBarGeometry[] = [];
     let pocGeom: VolumeProfilePocGeometry | null = null;
-    const maxY = showVolume ? height * 0.78 : height - 6;
+    const chartHeight = currentChartHeight();
+    const maxY = showVolume ? chartHeight * 0.78 : chartHeight - 6;
 
     for (const bucket of profile.buckets) {
       if (!(bucket.totalVolume > 0)) continue;
@@ -824,16 +848,19 @@
       lineTagGeometries = [];
       return;
     }
+    const chartHeight = currentChartHeight();
     const paneWidth = chart.timeScale().width();
     const shellWidth = container.clientWidth;
     const priceAxisWidth = Math.max(0, Math.ceil(chart.priceScale('right').width() || 0));
     const plotRight = Math.max(1, Math.min(paneWidth, shellWidth - priceAxisWidth));
+    const minY = 10;
+    const maxY = Math.max(minY, chartHeight - 28);
     const tags: Array<LineTagGeometry & { rawY: number }> = [];
     for (const line of horizontal) {
       const price = line.points.at(-1)?.value ?? 0;
       const coordinate = candleSeries.priceToCoordinate(price);
       if (coordinate === null || coordinate === undefined || !Number.isFinite(coordinate)) continue;
-      if (coordinate < 2 || coordinate > height - 2) continue;
+      if (coordinate < 2 || coordinate > chartHeight - 2) continue;
       const priceText = formatChartPrice(price);
       const text = `${line.label} ${priceText}`;
       tags.push({
@@ -842,20 +869,38 @@
         color: line.color,
         textColor: tagTextColor(line.color),
         x: plotRight - 3,
-        y: coordinate,
+        y: Math.min(Math.max(coordinate, minY), maxY),
         rawY: coordinate
       });
     }
     // Vertical collision control: lines cluster at nearby prices, so spread the
     // tags by a minimum pixel gap while keeping their order price-faithful.
-    // Forward-only spreading is monotone and therefore overlap-free; tags are
-    // ~18px tall at the 10px font size, so the gap must exceed that.
+    // Forward spread then backward clamp prevents bottom tags from being clipped.
     tags.sort((a, b) => a.rawY - b.rawY);
     const minGap = 19;
     for (let index = 1; index < tags.length; index += 1) {
       const previous = tags[index - 1]!;
       const current = tags[index]!;
       if (current.y - previous.y < minGap) current.y = previous.y + minGap;
+    }
+    if (tags.length) {
+      const overflow = tags[tags.length - 1]!.y - maxY;
+      if (overflow > 0) {
+        tags[tags.length - 1]!.y = maxY;
+        for (let index = tags.length - 2; index >= 0; index -= 1) {
+          const next = tags[index + 1]!;
+          const current = tags[index]!;
+          if (next.y - current.y < minGap) current.y = next.y - minGap;
+        }
+        if (tags[0]!.y < minY) {
+          tags[0]!.y = minY;
+          for (let index = 1; index < tags.length; index += 1) {
+            const previous = tags[index - 1]!;
+            const current = tags[index]!;
+            if (current.y - previous.y < minGap) current.y = previous.y + minGap;
+          }
+        }
+      }
     }
     lineTagGeometries = tags.map(({ rawY: _rawY, ...tag }) => tag);
   }
@@ -893,7 +938,8 @@
       latestQuoteY = null;
       return;
     }
-    latestQuoteY = Math.min(Math.max(coordinate - 8, 10), height * 0.75);
+    const chartHeight = currentChartHeight();
+    latestQuoteY = Math.min(Math.max(coordinate, 16), Math.max(16, chartHeight - 36));
   }
 
   function formatCompactAmount(value: number): string {
@@ -1059,11 +1105,12 @@
   function formatTickmarkPrice(price: number): string {
     if (intraday && latestCandle && candleSeries) {
       const tickY = candleSeries.priceToCoordinate(price);
-      const quoteY = candleSeries.priceToCoordinate(latestCandle.close);
+      const quotePrice = effectiveLatestClose(candles) ?? latestCandle.close;
+      const quoteY = candleSeries.priceToCoordinate(quotePrice);
       if (
         tickY !== null && tickY !== undefined && Number.isFinite(tickY)
         && quoteY !== null && quoteY !== undefined && Number.isFinite(quoteY)
-        && Math.abs(tickY - quoteY) < 28
+        && Math.abs(tickY - quoteY) < 13
       ) {
         return '';
       }
@@ -1252,21 +1299,19 @@
 
 <div
   class="chart-shell"
-  style={`height:${height}px;--candle-text-up:${activeColors.textUp};--candle-text-down:${activeColors.textDown};--candle-border-up:rgba(${activeColors.upRgb}, 0.36);--candle-border-down:rgba(${activeColors.downRgb}, 0.36);--candle-badge-up:${activeColors.badgeTextUp};--candle-badge-down:${activeColors.badgeTextDown};--vp-up-rgb:${activeColors.upRgb};--vp-down-rgb:${activeColors.downRgb}`}
+  class:fill-height={fillHeight}
+  style={`${fillHeight ? `min-height:${height}px;` : `height:${height}px;`}--candle-text-up:${activeColors.textUp};--candle-text-down:${activeColors.textDown};--candle-border-up:rgba(${activeColors.upRgb}, 0.36);--candle-border-down:rgba(${activeColors.downRgb}, 0.36);--candle-badge-up:${activeColors.badgeTextUp};--candle-badge-down:${activeColors.badgeTextDown};--vp-up-rgb:${activeColors.upRgb};--vp-down-rgb:${activeColors.downRgb}`}
 >
   <div bind:this={container} class="chart"></div>
   {#if sessionStats}
     <div class="chart-stats">
       <span>最新 {formatChartPrice(sessionStats.close)}</span>
-      <strong class:positive={sessionStats.openChange >= 0} class:negative={sessionStats.openChange < 0}>
-        较开盘 {sessionStats.openChange >= 0 ? '+' : ''}{sessionStats.openPct.toFixed(2)}%
-      </strong>
       {#if sessionStats.previousClose !== null && sessionStats.previousPct !== null}
         <strong class:positive={(sessionStats.previousChange ?? 0) >= 0} class:negative={(sessionStats.previousChange ?? 0) < 0}>
           较昨收 {(sessionStats.previousChange ?? 0) >= 0 ? '+' : ''}{sessionStats.previousPct.toFixed(2)}%
         </strong>
+        <em class="chart-stats-ref">昨收 {formatChartPrice(sessionStats.previousClose)}</em>
       {/if}
-      <em class="chart-stats-ref">开 {formatChartPrice(sessionStats.open)}{sessionStats.previousClose !== null ? ` · 昨收 ${formatChartPrice(sessionStats.previousClose)}` : ''}</em>
     </div>
   {/if}
   {#if showVolumeAverage || (showCvd && cvdSummary)}
@@ -1296,6 +1341,12 @@
     </div>
   {/if}
   {#if intraday && latestQuoteY !== null && latestCandle}
+    <div
+      class="latest-price-line"
+      class:positive={latestCandle.close >= latestCandle.open}
+      class:negative={latestCandle.close < latestCandle.open}
+      style={`top:${latestQuoteY}px`}
+    ></div>
     <div
       class="latest-quote-badge"
       class:positive={latestCandle.close >= latestCandle.open}
@@ -1408,6 +1459,10 @@
     border: 1px solid rgba(148, 163, 184, 0.14);
     border-radius: 12px;
     background: #101418;
+  }
+  .chart-shell.fill-height {
+    flex: 1 1 0;
+    height: 100%;
   }
   .chart {
     width: 100%;
@@ -1573,22 +1628,45 @@
     pointer-events: auto;
   }
 
+  .latest-price-line {
+    position: absolute;
+    z-index: 4;
+    left: 0;
+    right: 0;
+    height: 0;
+    border-top: 1px dashed rgba(248, 250, 252, 0.72);
+    pointer-events: none;
+    transform: translateY(-0.5px);
+  }
+
+  .latest-price-line.positive {
+    border-top-color: var(--candle-text-up, #f87171);
+    opacity: 0.78;
+  }
+
+  .latest-price-line.negative {
+    border-top-color: var(--candle-text-down, #4ade80);
+    opacity: 0.78;
+  }
+
   .latest-quote-badge {
     position: absolute;
     z-index: 6;
-    right: 4px;
+    right: 2px;
     display: flex;
-    min-width: 58px;
+    min-width: 72px;
     flex-direction: column;
     align-items: center;
-    padding: 2px 5px 3px;
-    border: 1px solid rgba(148, 163, 184, 0.2);
-    border-radius: 5px;
-    background: rgba(8, 13, 19, 0.92);
+    padding: 2px 6px;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    border-radius: 4px;
+    background: rgba(8, 13, 19, 0.96);
     font-variant-numeric: tabular-nums;
-    line-height: 1.15;
+    line-height: 1.1;
     white-space: nowrap;
     pointer-events: none;
+    transform: translateY(-50%);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
   }
 
   .latest-quote-badge strong {

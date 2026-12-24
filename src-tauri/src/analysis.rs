@@ -260,8 +260,12 @@ pub fn analyze_period_candles_with_daily(
     };
     let vwap_distance_pct = vwap.and_then(|v| (v != 0.0).then(|| (close / v - 1.0) * 100.0));
     let ma_fast = exponential_moving_average(candles, 20);
-    let slow_period = if bars >= 50 { 50 } else { 21 };
-    let ma_slow = exponential_moving_average(candles, slow_period);
+    let slow_period = 50;
+    let ma_slow = if bars >= slow_period {
+        exponential_moving_average(candles, slow_period)
+    } else {
+        None
+    };
     let volume_ratio = recent_volume_ratio(candles, 5, 20);
     let rsi14 = rsi(candles, 14);
     let atr_abs = wilder_atr(candles, 14);
@@ -300,7 +304,7 @@ pub fn analyze_period_candles_with_daily(
         .map(|d| close < d.low - break_tol)
         .unwrap_or(close < prior_low - break_tol);
 
-    let (structure, structure_score) = swing_structure(candles, atr_unit);
+    let (structure, structure_score) = swing_structure(candles, atr_unit, ma_fast);
     let volume_available = session_candles.iter().any(|candle| candle.volume > 0.0);
 
     let mut score: f64 = structure_score;
@@ -395,7 +399,8 @@ pub fn analyze_period_candles_with_daily(
             let daily_atr = wilder_atr(daily_candles, 14)
                 .unwrap_or(close * 0.01)
                 .max(1e-6);
-            let (_, daily_struct_score) = swing_structure(daily_candles, daily_atr);
+            let (_, daily_struct_score) =
+                swing_structure(daily_candles, daily_atr, Some(daily_ema20));
             let daily_bias = daily_struct_score + if close > daily_ema20 { 12.0 } else { -12.0 };
             if daily_bias >= 18.0 && score <= -15.0 {
                 daily_conflict = true;
@@ -870,7 +875,7 @@ struct SwingPivot {
     is_high: bool,
 }
 
-fn swing_structure(candles: &[Candle], atr: f64) -> (String, f64) {
+fn swing_structure(candles: &[Candle], atr: f64, ema20: Option<f64>) -> (String, f64) {
     let len = candles.len();
     if len < 12 {
         return ("未知".to_string(), 0.0);
@@ -978,9 +983,39 @@ fn swing_structure(candles: &[Candle], atr: f64) -> (String, f64) {
         let broke_lh = latest_close > highs[highs.len() - 1] + tol;
 
         if (hh && hl && !broke_hl) || (hl && broke_lh) {
+            let last_h = highs[highs.len() - 1];
+            let last_l = lows[lows.len() - 1];
+            let span = last_h - last_l;
+            let retrace = if span > tol && !broke_lh {
+                (last_h - latest_close) / span
+            } else {
+                0.0
+            };
+            let below_ema = ema20.is_some_and(|e| latest_close < e);
+            if retrace >= 0.5 && below_ema {
+                return ("多头深回撤/转弱".to_string(), 0.0);
+            }
+            if retrace >= 0.382 && below_ema {
+                return ("多头波段回撤".to_string(), 6.0);
+            }
             return ("上升结构".to_string(), 22.0);
         }
         if (lh && ll && !broke_lh) || (lh && broke_hl) {
+            let last_h = highs[highs.len() - 1];
+            let last_l = lows[lows.len() - 1];
+            let span = last_h - last_l;
+            let rebound = if span > tol && !broke_hl {
+                (latest_close - last_l) / span
+            } else {
+                0.0
+            };
+            let above_ema = ema20.is_some_and(|e| latest_close > e);
+            if rebound >= 0.5 && above_ema {
+                return ("空头深反弹/转强".to_string(), 0.0);
+            }
+            if rebound >= 0.382 && above_ema {
+                return ("空头波段反弹".to_string(), -6.0);
+            }
             return ("下降结构".to_string(), -22.0);
         }
         if hh && hl && broke_hl {

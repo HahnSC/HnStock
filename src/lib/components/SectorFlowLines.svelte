@@ -4,9 +4,12 @@
   import type { SectorFlowSeriesLine, SectorFlowSeriesResponse } from '../types';
 
   export let data: SectorFlowSeriesResponse | null = null;
+  export let compact = false;
 
-  const PAD = { left: 56, right: 10, top: 16, bottom: 32 };
-  const END_LABEL_GAP = 18;
+  const PAD = { left: 48, right: 142, top: 14, bottom: 26 };
+  const LABEL_GAP = 17;
+  const PILL_HEIGHT = 14.5;
+  const PILL_WIDTH = 128;
 
   interface HoverItem {
     name: string;
@@ -22,20 +25,14 @@
     threshold: number;
   }
 
-  type LeaderLine = SectorFlowSeriesLine & { color: string; latest: number };
+  type StyledLine = SectorFlowSeriesLine & { color: string; latest: number; rank: number };
 
-  interface EndLabelItem {
-    code: string;
-    name: string;
-    color: string;
-    latest: number;
-    y: number;
-  }
-
+  let root: HTMLDivElement;
   let wrapper: HTMLDivElement;
   let canvas: HTMLCanvasElement;
   let resizeObserver: ResizeObserver | undefined;
-  let chartSize = 640;
+  let chartWidth = 640;
+  let chartHeight = 460;
   let hoverItems: HoverItem[] = [];
   let hoverLabel = '';
   let tooltipX = 0;
@@ -43,26 +40,14 @@
   let hoverOrdinal: number | null = null;
 
   $: lines = (data?.sectors ?? []).filter((item) => item.points.length);
-  $: coloredLines = lines.map((item, index) => ({ ...item, color: colorFor(item.code, index) }));
-  $: positiveLeaders = coloredLines
-    .map((item) => ({ ...item, latest: latestValue(item) }))
-    .filter((item) => item.latest > 0)
-    .sort((a, b) => b.latest - a.latest)
-    .slice(0, 3);
-  $: negativeLeaders = coloredLines
-    .map((item) => ({ ...item, latest: latestValue(item) }))
-    .filter((item) => item.latest < 0)
-    .sort((a, b) => a.latest - b.latest)
-    .slice(0, 3);
-  $: leaderLines = [...positiveLeaders, ...negativeLeaders];
-  $: highlightCodes = new Set(leaderLines.map((item) => item.code));
-  $: scaleInfo = computeYBounds(coloredLines);
-  $: endLabels = layoutEndLabels(leaderLines, scaleInfo, chartSize);
+  $: rankedLines = buildRankedLines(lines);
+  $: scaleInfo = computeYBounds(rankedLines);
   $: if (canvas) drawChart();
 
   onMount(() => {
     resizeObserver = new ResizeObserver(syncCanvasSize);
     if (wrapper) resizeObserver.observe(wrapper);
+    if (root) resizeObserver.observe(root);
     syncCanvasSize();
   });
 
@@ -72,79 +57,198 @@
 
   function syncCanvasSize() {
     if (!wrapper) return;
-    const nextSize = Math.max(320, Math.round(wrapper.clientWidth || 640));
-    if (nextSize !== chartSize) chartSize = nextSize;
+    const nextW = Math.max(360, Math.round(wrapper.clientWidth || 640));
+    let nextH = compact ? Math.round((root?.clientHeight || 460) - (data ? 26 : 4)) : Math.min(640, Math.max(420, Math.round(nextW * 0.78)));
+    nextH = Math.max(240, nextH);
+    if (nextW !== chartWidth || nextH !== chartHeight) {
+      chartWidth = nextW;
+      chartHeight = nextH;
+    }
     drawChart();
+  }
+
+  function buildRankedLines(items: SectorFlowSeriesLine[]): StyledLine[] {
+    const withLatest = items.map((item) => ({ ...item, latest: latestValue(item) }));
+    const positives = withLatest.filter((i) => i.latest >= 0).sort((a, b) => b.latest - a.latest);
+    const negatives = withLatest.filter((i) => i.latest < 0).sort((a, b) => a.latest - b.latest);
+
+    const posColors = ['#f87171', '#fb7185', '#fb923c', '#f59e0b', '#facc15', '#ea580c', '#e11d48'];
+    const negColors = ['#34d399', '#2dd4bf', '#10b981', '#22c55e', '#38bdf8', '#14b8a6', '#4ade80'];
+
+    const result: StyledLine[] = [];
+    positives.forEach((item, idx) => {
+      result.push({
+        ...item,
+        rank: idx,
+        color: idx < posColors.length ? posColors[idx]! : '#dc2626'
+      });
+    });
+    negatives.forEach((item, idx) => {
+      result.push({
+        ...item,
+        rank: idx,
+        color: idx < negColors.length ? negColors[idx]! : '#16a34a'
+      });
+    });
+    return result;
+  }
+
+  function pickLabelLines(items: StyledLine[], plotHeight: number): StyledLine[] {
+    const maxCount = Math.max(6, Math.floor((plotHeight - 10) / LABEL_GAP));
+    if (items.length <= maxCount) {
+      return [...items].sort((a, b) => b.latest - a.latest);
+    }
+    const positives = items.filter((i) => i.latest >= 0).sort((a, b) => b.latest - a.latest);
+    const negatives = items.filter((i) => i.latest < 0).sort((a, b) => a.latest - b.latest);
+
+    const half = Math.floor(maxCount / 2);
+    let takePos = Math.min(positives.length, Math.max(3, Math.round((positives.length / items.length) * maxCount)));
+    let takeNeg = Math.min(negatives.length, maxCount - takePos);
+    if (takePos + takeNeg < maxCount) {
+      if (takePos < positives.length) takePos = Math.min(positives.length, maxCount - takeNeg);
+      else if (takeNeg < negatives.length) takeNeg = Math.min(negatives.length, maxCount - takePos);
+    }
+    // Keep at least a balanced view if one side dominates
+    if (positives.length >= 3 && takePos < Math.min(3, half)) {
+      takePos = Math.min(positives.length, 3);
+      takeNeg = Math.min(negatives.length, maxCount - takePos);
+    }
+    if (negatives.length >= 3 && takeNeg < Math.min(3, half)) {
+      takeNeg = Math.min(negatives.length, 3);
+      takePos = Math.min(positives.length, maxCount - takeNeg);
+    }
+
+    return [...positives.slice(0, takePos), ...negatives.slice(0, takeNeg)].sort((a, b) => b.latest - a.latest);
   }
 
   function drawChart() {
     if (!canvas || !wrapper) return;
-    const size = chartSize;
+    const width = chartWidth;
+    const height = chartHeight;
     const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.round(size * dpr);
-    canvas.height = Math.round(size * dpr);
-    canvas.style.width = `${size}px`;
-    canvas.style.height = `${size}px`;
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+    canvas.style.width = `${width}px`;
+    canvas.style.height = `${height}px`;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
+
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, size, size);
-    ctx.fillStyle = '#101418';
-    ctx.fillRect(0, 0, size, size);
-    if (!coloredLines.length) {
+    ctx.clearRect(0, 0, width, height);
+    ctx.fillStyle = '#0f141a';
+    ctx.fillRect(0, 0, width, height);
+
+    const plotWidth = Math.max(120, width - PAD.left - PAD.right);
+    const plotHeight = Math.max(100, height - PAD.top - PAD.bottom);
+    const plotRight = PAD.left + plotWidth;
+    const plotBottom = PAD.top + plotHeight;
+
+    if (!rankedLines.length) {
       ctx.fillStyle = '#687989';
       ctx.font = '12px sans-serif';
-      ctx.fillText('暂无分钟采集序列', PAD.left, 52);
+      ctx.fillText('暂无分钟采集序列', PAD.left + 8, PAD.top + 36);
       return;
     }
 
-    const xMax = computeXMax(coloredLines);
+    const xMax = computeXMax(rankedLines);
     const yMin = scaleInfo.min;
     const yMax = scaleInfo.max;
-    const plotWidth = size - PAD.left - PAD.right;
-    const plotHeight = size - PAD.top - PAD.bottom;
-    const x = (ordinal: number) => PAD.left + (ordinal / xMax) * plotWidth;
     const scaleSpan = Math.max(1e-9, yMax - yMin);
+    const x = (ordinal: number) => PAD.left + (ordinal / xMax) * plotWidth;
     const y = (value: number) => PAD.top + ((yMax - compressValue(value, scaleInfo.threshold)) / scaleSpan) * plotHeight;
+    const zeroY = Math.max(PAD.top, Math.min(plotBottom, y(0)));
 
-    drawAxes(ctx, size, xMax, scaleInfo.rawMin, scaleInfo.rawMax, scaleInfo.threshold, x, y, plotWidth, plotHeight);
+    // Red/green shaded plot background split at zero line
+    if (zeroY > PAD.top) {
+      const topGrad = ctx.createLinearGradient(0, PAD.top, 0, zeroY);
+      topGrad.addColorStop(0, 'rgba(239, 68, 68, 0.14)');
+      topGrad.addColorStop(1, 'rgba(239, 68, 68, 0.025)');
+      ctx.fillStyle = topGrad;
+      ctx.fillRect(PAD.left, PAD.top, plotWidth, zeroY - PAD.top);
+    }
+    if (plotBottom > zeroY) {
+      const botGrad = ctx.createLinearGradient(0, zeroY, 0, plotBottom);
+      botGrad.addColorStop(0, 'rgba(16, 185, 129, 0.025)');
+      botGrad.addColorStop(1, 'rgba(16, 185, 129, 0.14)');
+      ctx.fillStyle = botGrad;
+      ctx.fillRect(PAD.left, zeroY, plotWidth, plotBottom - zeroY);
+    }
 
+    drawAxes(ctx, xMax, scaleInfo.rawMin, scaleInfo.rawMax, scaleInfo.threshold, x, y, plotWidth, plotHeight, plotRight, plotBottom);
+
+    // Choose highlighted lines for leader lines & pill badges
+    const labeledLines = pickLabelLines(rankedLines, plotHeight);
+    const labelSet = new Set(labeledLines.map((i) => i.code));
+
+    // Draw background lines first
     ctx.save();
     ctx.beginPath();
     ctx.rect(PAD.left, PAD.top, plotWidth, plotHeight);
     ctx.clip();
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
-    for (const line of coloredLines) {
+    for (const line of rankedLines) {
+      if (labelSet.has(line.code)) continue;
       drawSeries(ctx, line, x, y, {
-        color: line.color,
-        alpha: coloredLines.length > 80 ? 0.32 : 0.48,
-        width: coloredLines.length > 80 ? 0.72 : 0.95
+        color: line.latest >= 0 ? '#ef4444' : '#10b981',
+        alpha: 0.22,
+        width: 0.85
       });
     }
-    for (const line of coloredLines.filter((item) => highlightCodes.has(item.code))) {
-      drawSeries(ctx, line, x, y, { color: line.color, alpha: 0.97, width: 1.9 });
+    // Draw labeled lines on top, stronger stroke for leaders
+    for (const line of labeledLines) {
+      const isTop = line.rank < 3;
+      drawSeries(ctx, line, x, y, {
+        color: line.color,
+        alpha: isTop ? 0.96 : 0.78,
+        width: isTop ? 2.1 : 1.25
+      });
     }
     ctx.restore();
 
-    drawEndpointMarkers(ctx, leaderLines, x, y, plotWidth, plotHeight);
+    // Draw endpoint dots, angled leader lines, and right-side pill badges
+    drawLeaderBadges(ctx, labeledLines, x, y, plotRight, plotBottom);
 
+    // Top-left time badge inside plot area
+    if (data?.last_time_ms) {
+      const timeText = `时间: ${formatTime(data.last_time_ms).slice(0, 5)}`;
+      ctx.save();
+      ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+      const tw = ctx.measureText(timeText).width;
+      const bx = PAD.left + 8;
+      const by = PAD.top + 6;
+      drawRoundedRect(ctx, bx, by, tw + 12, 18, 5);
+      ctx.fillStyle = 'rgba(15, 23, 32, 0.88)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.26)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.fillStyle = '#e2e8f0';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(timeText, bx + 6, by + 9.5);
+      ctx.restore();
+    }
+
+    // Hover vertical guide line
     if (hoverOrdinal !== null) {
       const hx = x(hoverOrdinal);
-      ctx.save();
-      ctx.strokeStyle = 'rgba(125, 211, 252, 0.45)';
-      ctx.setLineDash([4, 4]);
-      ctx.beginPath();
-      ctx.moveTo(hx, PAD.top);
-      ctx.lineTo(hx, size - PAD.bottom);
-      ctx.stroke();
-      ctx.restore();
+      if (hx >= PAD.left && hx <= plotRight) {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(125, 211, 252, 0.52)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(hx, PAD.top);
+        ctx.lineTo(hx, plotBottom);
+        ctx.stroke();
+        ctx.restore();
+      }
     }
   }
 
   function drawAxes(
     ctx: CanvasRenderingContext2D,
-    width: number,
     xMax: number,
     yMin: number,
     yMax: number,
@@ -152,58 +256,69 @@
     x: (ordinal: number) => number,
     y: (value: number) => number,
     plotWidth: number,
-    plotHeight: number
+    plotHeight: number,
+    plotRight: number,
+    plotBottom: number
   ) {
     ctx.save();
-    ctx.font = '10px sans-serif';
+    ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
     ctx.textBaseline = 'middle';
+
     for (const value of scaleTicks(yMin, yMax, threshold)) {
       const yy = y(value);
-      ctx.strokeStyle = value === 0 ? 'rgba(226, 232, 240, 0.26)' : 'rgba(148, 163, 184, 0.09)';
+      if (yy < PAD.top - 2 || yy > plotBottom + 2) continue;
       ctx.beginPath();
+      if (value === 0) {
+        ctx.strokeStyle = 'rgba(226, 232, 240, 0.36)';
+        ctx.setLineDash([4, 4]);
+        ctx.lineWidth = 1;
+      } else {
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
+        ctx.setLineDash([]);
+        ctx.lineWidth = 1;
+      }
       ctx.moveTo(PAD.left, yy);
-      ctx.lineTo(width - PAD.right, yy);
+      ctx.lineTo(plotRight, yy);
       ctx.stroke();
-      ctx.fillStyle = '#687989';
+      ctx.setLineDash([]);
+
+      ctx.fillStyle = value === 0 ? '#cbd5e1' : '#7c8e9e';
       ctx.textAlign = 'right';
-      ctx.fillText(compactAxisAmount(value), PAD.left - 7, yy);
+      ctx.fillText(compactAxisAmount(value), PAD.left - 6, yy);
     }
 
-    const ticks = [
+    // X-axis session ticks aligned with reference image
+    const baseTicks = [
       { minute: 0, label: '09:30' },
-      { minute: 30, label: '10:00' },
       { minute: 60, label: '10:30' },
-      { minute: 90, label: '11:00' },
-      { minute: 123, label: '13:00' },
-      { minute: 153, label: '13:30' },
+      { minute: 120, label: '11:30' },
       { minute: 183, label: '14:00' },
-      { minute: 213, label: '14:30' },
       { minute: 243, label: '15:00' }
-    ].filter((item) => item.minute <= xMax);
-    if (!ticks.some((item) => item.minute === Math.round(xMax)) && xMax > 8) {
-      ticks.push({ minute: Math.round(xMax), label: sessionOrdinalLabel(xMax) });
-    }
+    ];
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
-    for (const tick of ticks) {
+    for (const tick of baseTicks) {
+      if (tick.minute > xMax && tick.minute > 60) continue;
       const xx = x(tick.minute);
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
+      if (xx > plotRight + 2) continue;
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.06)';
       ctx.beginPath();
       ctx.moveTo(xx, PAD.top);
-      ctx.lineTo(xx, PAD.top + plotHeight);
+      ctx.lineTo(xx, plotBottom);
       ctx.stroke();
-      ctx.fillStyle = '#687989';
-      ctx.fillText(tick.label, xx, PAD.top + plotHeight + 9);
+      ctx.fillStyle = '#7c8e9e';
+      ctx.fillText(tick.label, xx, plotBottom + 7);
     }
 
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.18)';
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+    ctx.lineWidth = 1;
     ctx.strokeRect(PAD.left, PAD.top, plotWidth, plotHeight);
     ctx.restore();
   }
 
   function drawSeries(
     ctx: CanvasRenderingContext2D,
-    line: SectorFlowSeriesLine & { color: string },
+    line: StyledLine,
     x: (ordinal: number) => number,
     y: (value: number) => number,
     style: { color: string; alpha: number; width: number }
@@ -231,56 +346,104 @@
     ctx.restore();
   }
 
-  function drawEndpointMarkers(
+  function drawLeaderBadges(
     ctx: CanvasRenderingContext2D,
-    items: LeaderLine[],
+    items: StyledLine[],
     x: (ordinal: number) => number,
     y: (value: number) => number,
-    plotWidth: number,
-    plotHeight: number
+    plotRight: number,
+    plotBottom: number
   ) {
-    const plotRight = PAD.left + plotWidth;
-    const plotBottom = PAD.top + plotHeight;
-    for (const line of items) {
-      const point = line.points.at(-1);
-      if (!point) continue;
-      const ex = Math.min(x(sessionMinuteOrdinal(point.time_ms)), plotRight - 2);
-      const rawY = y(line.latest);
-      const ey = Math.max(PAD.top + 2, Math.min(plotBottom - 2, rawY));
+    if (!items.length) return;
+    const count = items.length;
+    const topY = PAD.top + PILL_HEIGHT / 2 + 2;
+    const bottomY = plotBottom - PILL_HEIGHT / 2 - 2;
+    const availH = Math.max(PILL_HEIGHT, bottomY - topY);
+    const step = count > 1 ? Math.min(LABEL_GAP + 3, availH / (count - 1)) : 0;
+    const startY = topY + Math.max(0, (availH - step * (count - 1)) / 2);
+    const pillX = plotRight + 8;
+
+    for (let i = 0; i < count; i += 1) {
+      const line = items[i]!;
+      const lastPt = line.points.at(-1);
+      if (!lastPt) continue;
+      const ex = Math.min(x(sessionMinuteOrdinal(lastPt.time_ms)), plotRight - 1);
+      const ey = Math.max(PAD.top + 2, Math.min(plotBottom - 2, y(line.latest)));
+      const labelY = count > 1 ? startY + i * step : (topY + bottomY) / 2;
+
+      // Angled leader line from endpoint dot to pill left edge
+      ctx.save();
+      ctx.strokeStyle = line.color;
+      ctx.globalAlpha = line.rank < 3 ? 0.65 : 0.34;
+      ctx.lineWidth = line.rank < 3 ? 1 : 0.75;
+      ctx.beginPath();
+      ctx.moveTo(ex, ey);
+      ctx.lineTo(pillX, labelY);
+      ctx.stroke();
+      ctx.restore();
+
+      // Endpoint dot
       ctx.save();
       ctx.fillStyle = line.color;
-      ctx.strokeStyle = 'rgba(5, 10, 16, 0.86)';
+      ctx.strokeStyle = '#0f141a';
       ctx.lineWidth = 1;
-      if (rawY < PAD.top || rawY > plotBottom) {
-        ctx.beginPath();
-        if (rawY < PAD.top) {
-          ctx.moveTo(ex, PAD.top + 1);
-          ctx.lineTo(ex - 4, PAD.top + 8);
-          ctx.lineTo(ex + 4, PAD.top + 8);
-        } else {
-          ctx.moveTo(ex, plotBottom - 1);
-          ctx.lineTo(ex - 4, plotBottom - 8);
-          ctx.lineTo(ex + 4, plotBottom - 8);
-        }
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
-      } else {
-        ctx.beginPath();
-        ctx.arc(ex, ey, 2.6, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-      }
+      ctx.beginPath();
+      ctx.arc(ex, ey, line.rank < 3 ? 3 : 2.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+
+      // Pill badge
+      const yiValue = line.latest / 1e8;
+      const valStr = `${yiValue >= 0 ? '+' : ''}${yiValue.toFixed(2)}`;
+      const maxNameLen = 5;
+      const shortName = line.name.length > maxNameLen ? line.name.slice(0, maxNameLen) : line.name;
+
+      ctx.save();
+      const py = labelY - PILL_HEIGHT / 2;
+      drawRoundedRect(ctx, pillX, py, PILL_WIDTH, PILL_HEIGHT, 4);
+      ctx.fillStyle = line.latest >= 0 ? 'rgba(69, 10, 10, 0.58)' : 'rgba(6, 78, 59, 0.52)';
+      ctx.fill();
+      ctx.strokeStyle = line.color;
+      ctx.globalAlpha = line.rank < 3 ? 0.95 : 0.68;
+      ctx.lineWidth = line.rank < 3 ? 1.15 : 0.85;
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+
+      ctx.font = '600 9.5px "PingFang SC", -apple-system, sans-serif';
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillText(shortName, pillX + 5, labelY + 0.5);
+
+      ctx.font = '700 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.textAlign = 'right';
+      ctx.fillStyle = line.latest >= 0 ? '#fca5a5' : '#6ee7b7';
+      ctx.fillText(valStr, pillX + PILL_WIDTH - 5, labelY + 0.5);
       ctx.restore();
     }
   }
 
+  function drawRoundedRect(ctx: CanvasRenderingContext2D, rx: number, ry: number, rw: number, rh: number, r: number) {
+    ctx.beginPath();
+    ctx.moveTo(rx + r, ry);
+    ctx.lineTo(rx + rw - r, ry);
+    ctx.quadraticCurveTo(rx + rw, ry, rx + rw, ry + r);
+    ctx.lineTo(rx + rw, ry + rh - r);
+    ctx.quadraticCurveTo(rx + rw, ry + rh, rx + rw - r, ry + rh);
+    ctx.lineTo(rx + r, ry + rh);
+    ctx.quadraticCurveTo(rx, ry + rh, rx, ry + rh - r);
+    ctx.lineTo(rx, ry + r);
+    ctx.quadraticCurveTo(rx, ry, rx + r, ry);
+    ctx.closePath();
+  }
+
   function handleMouseMove(event: MouseEvent) {
-    if (!canvas || !coloredLines.length) return;
+    if (!canvas || !rankedLines.length) return;
     const rect = canvas.getBoundingClientRect();
     const width = rect.width;
-    const plotWidth = width - PAD.left - PAD.right;
-    const xMax = computeXMax(coloredLines);
+    const plotWidth = Math.max(120, width - PAD.left - PAD.right);
+    const xMax = computeXMax(rankedLines);
     const raw = ((event.clientX - rect.left - PAD.left) / plotWidth) * xMax;
     const ordinal = Math.max(0, Math.min(xMax, raw));
     hoverOrdinal = ordinal;
@@ -288,7 +451,7 @@
     tooltipY = Math.max(8, event.clientY - rect.top - 12);
     hoverLabel = sessionOrdinalLabel(ordinal);
     const target = Math.round(ordinal);
-    hoverItems = coloredLines
+    hoverItems = rankedLines
       .map((line) => {
         let best: { distance: number; value: number } | null = null;
         for (const point of line.points) {
@@ -309,12 +472,13 @@
     drawChart();
   }
 
-  function computeXMax(items: Array<SectorFlowSeriesLine & { color: string }>): number {
+  function computeXMax(items: StyledLine[]): number {
     const max = Math.max(0, ...items.flatMap((line) => line.points.map((point) => sessionMinuteOrdinal(point.time_ms))));
-    return Math.max(30, Math.ceil(max));
+    // Keep x-axis spanning full trading day or slightly past current point so angled leader lines sit cleanly
+    return Math.max(243, Math.ceil(max));
   }
 
-  function computeYBounds(items: Array<SectorFlowSeriesLine & { color: string }>): YScaleInfo {
+  function computeYBounds(items: StyledLine[]): YScaleInfo {
     const values: number[] = [];
     const absolutePeaks: number[] = [];
     for (const line of items) {
@@ -385,75 +549,18 @@
     return sortedValues[lower]! * (1 - fraction) + sortedValues[upper]! * fraction;
   }
 
-  function layoutEndLabels(items: LeaderLine[], scale: YScaleInfo, size: number): EndLabelItem[] {
-    if (!items.length) return [];
-    const plotHeight = size - PAD.top - PAD.bottom;
-    const scaleSpan = Math.max(1e-9, scale.max - scale.min);
-    const minCenter = PAD.top + 8;
-    const maxCenter = size - PAD.bottom - 8;
-    const sorted = items
-      .map((item) => {
-        const scaledValue = compressValue(item.latest, scale.threshold);
-        const rawY = PAD.top + ((scale.max - scaledValue) / scaleSpan) * plotHeight;
-        return {
-          code: item.code,
-          name: item.name,
-          color: item.color,
-          latest: item.latest,
-          rawY: Math.max(minCenter, Math.min(maxCenter, rawY))
-        };
-      })
-      .sort((a, b) => a.rawY - b.rawY);
-
-    const positions = sorted.map((item) => item.rawY);
-    for (let index = 1; index < positions.length; index += 1) {
-      positions[index] = Math.max(positions[index]!, positions[index - 1]! + END_LABEL_GAP);
-    }
-    const overflow = positions[positions.length - 1]! - maxCenter;
-    if (overflow > 0) {
-      for (let index = 0; index < positions.length; index += 1) positions[index] = positions[index]! - overflow;
-      for (let index = positions.length - 2; index >= 0; index -= 1) {
-        positions[index] = Math.min(positions[index]!, positions[index + 1]! - END_LABEL_GAP);
-      }
-      const underflow = minCenter - positions[0]!;
-      if (underflow > 0) {
-        for (let index = 0; index < positions.length; index += 1) positions[index] = positions[index]! + underflow;
-      }
-    }
-
-    return sorted.map((item, index) => ({
-      code: item.code,
-      name: item.name,
-      color: item.color,
-      latest: item.latest,
-      y: positions[index]!
-    }));
-  }
-
   function latestValue(line: SectorFlowSeriesLine): number {
     return line.points.at(-1)?.net_inflow ?? 0;
   }
 
-  function colorFor(code: string, index: number): string {
-    let hash = 0;
-    for (const char of code) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
-    const hue = (hash * 47 + index * 29) % 360;
-    return `hsl(${hue}, 78%, 62%)`;
-  }
-
   function sessionMinuteOrdinal(timeMs: number): number {
-    const minute = chinaClockMinutes(timeMs);
-    if (minute <= 570) return 0;
-    if (minute <= 690) return minute - 570;
-    if (minute < 780) return 121;
-    return Math.min(243, 123 + minute - 780);
+    const minutes = clockMinutes(timeMs);
+    if (minutes <= 690) return Math.max(0, minutes - 570);
+    if (minutes >= 780) return 123 + Math.min(120, minutes - 780);
+    return 120;
   }
 
   function clockMinutes(timeMs: number): number {
-    return chinaClockMinutes(timeMs);
-  }
-
-  function chinaClockMinutes(timeMs: number): number {
     const shifted = new Date(timeMs + 8 * 3600 * 1000);
     return shifted.getUTCHours() * 60 + shifted.getUTCMinutes();
   }
@@ -485,36 +592,22 @@
   }
 </script>
 
-<div class="sector-flow-lines">
-  <div class="flow-chart-layout">
-    <div class="line-chart-wrap" bind:this={wrapper}>
-      <canvas
-        bind:this={canvas}
-        on:mousemove={handleMouseMove}
-        on:mouseleave={clearHover}
-        aria-label="全板块资金净额分钟折线图"
-      ></canvas>
-      {#if hoverItems.length}
-        <div class="chart-tooltip" style={`left:${tooltipX}px;top:${tooltipY}px`}>
-          <strong>{hoverLabel}</strong>
-          {#each hoverItems as item}
-            <div><i style={`background:${item.color}`}></i><span>{item.name}</span><b class:positive={item.value >= 0} class:negative={item.value < 0}>{signedAmount(item.value)}</b></div>
-          {/each}
-        </div>
-      {/if}
-    </div>
-
-    <div class="end-label-rail" style={`height:${chartSize + 2}px`}>
-      {#each endLabels as item (item.code)}
-        <div
-          class="end-label"
-          style={`top:${item.y + 1}px;--line-color:${item.color}`}
-          title={`${item.name} 最新净额 ${signedAmount(item.latest)}；纵轴中心区为线性，极端值按对数压缩`}
-        >
-          <i></i><span>{item.name}</span><b class:positive={item.latest >= 0} class:negative={item.latest < 0}>{signedAmount(item.latest)}</b>
-        </div>
-      {/each}
-    </div>
+<div class="sector-flow-lines" class:compact bind:this={root}>
+  <div class="line-chart-wrap" bind:this={wrapper}>
+    <canvas
+      bind:this={canvas}
+      on:mousemove={handleMouseMove}
+      on:mouseleave={clearHover}
+      aria-label="全板块资金净额分钟折线图"
+    ></canvas>
+    {#if hoverItems.length}
+      <div class="chart-tooltip" style={`left:${tooltipX}px;top:${tooltipY}px`}>
+        <strong>{hoverLabel}</strong>
+        {#each hoverItems as item}
+          <div><i style={`background:${item.color}`}></i><span>{item.name}</span><b class:positive={item.value >= 0} class:negative={item.value < 0}>{signedAmount(item.value)}</b></div>
+        {/each}
+      </div>
+    {/if}
   </div>
 
   {#if data}
@@ -522,8 +615,8 @@
       <span>采集 {data.sample_count} 分钟</span>
       <span>板块 {data.sector_count} 个</span>
       <span>{formatTime(data.first_time_ms)} - {formatTime(data.last_time_ms)}</span>
-      <span>右端为净流入 / 净流出前三</span>
-      <span>纵轴中心线性，极端值对数压缩</span>
+      <span>单位：亿元</span>
+      <span>极端值对数压缩</span>
     </div>
   {/if}
 </div>
@@ -533,81 +626,30 @@
     min-width: 0;
   }
 
-  .flow-chart-layout {
-    display: grid;
-    grid-template-columns: minmax(0, 640px) 142px;
-    gap: 8px;
-    justify-content: center;
-    align-items: start;
-    width: min(100%, 800px);
-    margin: 0 auto;
+  .sector-flow-lines.compact {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 0;
+    min-height: 0;
+    height: 100%;
   }
 
   .line-chart-wrap {
     position: relative;
+    flex: 1 1 0;
+    min-height: 0;
     width: 100%;
     overflow: hidden;
     border: 1px solid rgba(148, 163, 184, 0.14);
     border-radius: 12px;
-    background: #101418;
+    background: #0f141a;
   }
 
   canvas {
     display: block;
-    cursor: crosshair;
-  }
-
-  .end-label-rail {
-    position: relative;
-    width: 142px;
-  }
-
-  .end-label {
-    position: absolute;
-    left: 0;
-    display: grid;
-    grid-template-columns: 7px minmax(0, 1fr) auto;
-    gap: 4px;
-    align-items: center;
     width: 100%;
-    padding-left: 10px;
-    transform: translateY(-50%);
-    color: #9fb0be;
-    font-size: 10px;
-    white-space: nowrap;
-  }
-
-  .end-label::before {
-    position: absolute;
-    top: 50%;
-    left: 0;
-    width: 8px;
-    border-top: 1px solid var(--line-color);
-    opacity: 0.72;
-    content: '';
-  }
-
-  .end-label i,
-  .chart-tooltip i {
-    display: inline-block;
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-  }
-
-  .end-label i {
-    background: var(--line-color);
-  }
-
-  .end-label span {
-    overflow: hidden;
-    color: #c8d5df;
-    text-overflow: ellipsis;
-  }
-
-  .end-label b {
-    font-weight: 650;
-    font-variant-numeric: tabular-nums;
+    height: 100%;
+    cursor: crosshair;
   }
 
   .chart-tooltip {
@@ -617,7 +659,7 @@
     padding: 8px 9px;
     border: 1px solid rgba(125, 211, 252, 0.22);
     border-radius: 9px;
-    background: rgba(5, 10, 16, 0.92);
+    background: rgba(5, 10, 16, 0.94);
     box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
     pointer-events: none;
   }
@@ -651,12 +693,13 @@
   }
 
   .series-meta {
+    flex: 0 0 auto;
     display: flex;
     flex-wrap: wrap;
-    gap: 12px;
-    width: min(100%, 800px);
-    margin: 7px auto 0;
+    gap: 10px;
+    margin: 5px 0 0;
     color: #687989;
     font-size: 10px;
+    justify-content: center;
   }
 </style>

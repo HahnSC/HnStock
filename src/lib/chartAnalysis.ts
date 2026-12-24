@@ -964,9 +964,9 @@ function assessTimeframeSwings(candles: Candle[], tickSize: number): SwingAssess
   const atr = computeLatestAtr(candles, 14, tickSize);
   const atrPct = latest.close > 0 ? (atr / latest.close) * 100 : null;
   const ema20Series = computeEmaSeries(candles, 20);
-  const ema50Series = computeEmaSeries(candles, candles.length >= 50 ? 50 : 21);
+  const ema50Series = candles.length >= 50 ? computeEmaSeries(candles, 50) : [];
   const ema20 = ema20Series.at(-1) ?? latest.close;
-  const ema50 = candles.length >= 21 ? (ema50Series.at(-1) ?? null) : null;
+  const ema50 = ema50Series.length ? (ema50Series.at(-1) ?? null) : null;
   const slopeLookback = Math.min(8, ema20Series.length - 1);
   const ema20SlopeAtr = slopeLookback > 0 && atr > 0
     ? (ema20 - ema20Series[ema20Series.length - 1 - slopeLookback]!) / (atr * slopeLookback)
@@ -998,13 +998,39 @@ function assessTimeframeSwings(candles: Candle[], tickSize: number): SwingAssess
     const brokeAboveLastHigh = latest.close > hLast.price + stepTol;
 
     if ((hh && hl && !brokeBelowLastLow) || (hl && brokeAboveLastHigh)) {
-      structure = regime.tight ? '多头窄通道' : '上升波段 (HH/HL)';
-      swingDir = 'up';
-      score += regime.tight ? 34 : 26;
+      const upLegSpan = hLast.price - lLast.price;
+      const retraceFromHigh = upLegSpan > stepTol && !brokeAboveLastHigh
+        ? (hLast.price - latest.close) / upLegSpan
+        : 0;
+      if (retraceFromHigh >= 0.5 && latest.close < ema20) {
+        structure = '多头深回撤/转弱';
+        swingDir = 'flat';
+      } else if (retraceFromHigh >= 0.382 && latest.close < ema20) {
+        structure = '多头波段回撤';
+        swingDir = 'flat';
+        score += 8;
+      } else {
+        structure = regime.tight ? '多头窄通道' : '上升波段 (HH/HL)';
+        swingDir = 'up';
+        score += regime.tight ? 34 : 26;
+      }
     } else if ((lh && ll && !brokeAboveLastHigh) || (lh && brokeBelowLastLow)) {
-      structure = regime.tight ? '空头窄通道' : '下降波段 (LH/LL)';
-      swingDir = 'down';
-      score -= regime.tight ? 34 : 26;
+      const downLegSpan = hLast.price - lLast.price;
+      const reboundFromLow = downLegSpan > stepTol && !brokeBelowLastLow
+        ? (latest.close - lLast.price) / downLegSpan
+        : 0;
+      if (reboundFromLow >= 0.5 && latest.close > ema20) {
+        structure = '空头深反弹/转强';
+        swingDir = 'flat';
+      } else if (reboundFromLow >= 0.382 && latest.close > ema20) {
+        structure = '空头波段反弹';
+        swingDir = 'flat';
+        score -= 8;
+      } else {
+        structure = regime.tight ? '空头窄通道' : '下降波段 (LH/LL)';
+        swingDir = 'down';
+        score -= regime.tight ? 34 : 26;
+      }
     } else if (hh && hl && brokeBelowLastLow) {
       structure = '多头结构破位';
       swingDir = 'down';
@@ -3406,10 +3432,26 @@ function buildMultiTimeframeAnalysis(params: {
     evidence.push(`近期已收盘 K 线出现「${trig.label}」${locNote}`);
   } else if (isSubminuteTimeframe(timeframe)) {
     ltfTriggerText = '秒级微观观察：仅关注高周期关键位反应';
+  } else if (localSwing.structure === '多头深回撤/转弱') {
+    ltfTriggerText = '冲高回落失守 EMA20，等待止跌企稳或重新站回均线';
+  } else if (localSwing.structure === '空头深反弹/转强') {
+    ltfTriggerText = '急跌反抽站上 EMA20，等待回踩确认或受阻信号';
   } else if (localSwing.direction === 'up') {
-    ltfTriggerText = Math.abs(emaDistAtr) <= 0.7 ? '回踩 EMA20 观察企稳' : '多头推进中，等待回调企稳或双底结构';
+    if (emaDistAtr < -0.7) {
+      ltfTriggerText = '跌破 EMA20 回调转弱，等待重新站回或企稳';
+    } else if (Math.abs(emaDistAtr) <= 0.7) {
+      ltfTriggerText = '回踩 EMA20 观察企稳';
+    } else {
+      ltfTriggerText = '多头推进中，等待回调企稳或双底结构';
+    }
   } else if (localSwing.direction === 'down') {
-    ltfTriggerText = Math.abs(emaDistAtr) <= 0.7 ? '反抽 EMA20 观察受阻' : '空头推进中，等待反抽受阻或双顶结构';
+    if (emaDistAtr > 0.7) {
+      ltfTriggerText = '站上 EMA20 反弹转强，等待回踩确认或突破';
+    } else if (Math.abs(emaDistAtr) <= 0.7) {
+      ltfTriggerText = '反抽 EMA20 观察受阻';
+    } else {
+      ltfTriggerText = '空头推进中，等待反抽受阻或双顶结构';
+    }
   }
 
   if (volumeRatio !== null) {
@@ -3434,7 +3476,11 @@ function buildMultiTimeframeAnalysis(params: {
     evidence.unshift(detail);
   }
   if (fibSetup) {
-    const goldenConfluence = fibSetup.levels.find((l) => l.confluentWith && (l.ratio === 0.382 || l.ratio === 0.5 || l.ratio === 0.618));
+    const goldenConfluence = fibSetup.levels.find((l) => {
+      if (!l.confluentWith || (l.ratio !== 0.382 && l.ratio !== 0.5 && l.ratio !== 0.618)) return false;
+      const distPct = latest.close > 0 ? Math.abs(l.price - latest.close) / latest.close : 0;
+      return distPct <= 0.05;
+    });
     if (goldenConfluence) {
       const tfTag = fibSetup.label || timeframeConfigs[fibSetup.timeframe].shortLabel.toUpperCase();
       evidence.unshift(

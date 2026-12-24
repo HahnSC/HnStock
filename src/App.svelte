@@ -26,6 +26,7 @@
     loadCachedKlineCandles,
     loadKlineCandles,
     loadSectorFlowDetail as fetchSectorFlowDetail,
+    loadMarketIndices as fetchMarketIndices,
     loadSectorFlows as fetchSectorFlows,
     loadSectorFlowSeries as fetchSectorFlowSeries,
     fetchRtTicks,
@@ -50,16 +51,30 @@
     type HigherTimeframeChannelInput,
     type MultiTimeframePaOptions
   } from './lib/chartAnalysis';
-  import { createDemoAnalysis, createDemoFxAnalysis, createDemoFxTimeframeCandles, createDemoHistoryPage, createDemoSectorDetail, createDemoSectorFlows, createDemoSectorFlowSeries, createDemoTimeframeCandles } from './lib/demo';
+  import { createDemoAnalysis, createDemoFxAnalysis, createDemoFxTimeframeCandles, createDemoHistoryPage, createDemoMarketIndices, createDemoSectorDetail, createDemoSectorFlows, createDemoSectorFlowSeries, createDemoTimeframeCandles } from './lib/demo';
   import { formatAmount, formatDateNumber, formatFactorValue, formatPercent, formatPrice, formatTime, signedClass } from './lib/format';
   import { hasUsableVolume, isForexActiveAt, isForexSymbol, isForexWeekendClosedAt, nextForexCandleEnd, nextForexSessionOpen, periodCandleComplete, priceDigitsForSymbol, supportsCapitalFlow, supportsOrderBook, tradingDateKey } from './lib/market';
   import { isDailyPlusTimeframe, isSubminuteTimeframe, isTimeframe, minAutoRefreshMs, timeframeConfigs, timeframeGroups } from './lib/timeframes';
-  import type { AnalysisPayload, AuthStatus, Candle, IntradayAnalysis, OrderBookLevel, OrderBookSnapshot, OrderflowSnapshot, PaAnchorMode, QuantFactor, RealtimeEvent, SectorDimension, SectorFlowDetail, SectorFlowItem, SectorFlowResponse, SectorFlowSeriesResponse, Timeframe } from './lib/types';
+  import type { AnalysisPayload, AuthStatus, Candle, IntradayAnalysis, MarketIndicesResponse, OrderBookLevel, OrderBookSnapshot, OrderflowSnapshot, PaAnchorMode, QuantFactor, RealtimeEvent, SectorDimension, SectorFlowDetail, SectorFlowItem, SectorFlowResponse, SectorFlowSeriesResponse, Timeframe } from './lib/types';
 
   const SYMBOL_STORAGE_KEY = 'hnstockview.symbol';
+  const RECENT_SYMBOLS_STORAGE_KEY = 'hnstockview.recentSymbols';
   const TIMEFRAME_STORAGE_KEY = 'hnstockview.timeframe';
   const PA_ANCHOR_STORAGE_KEY = 'hnstockview.paAnchorMode';
   const LONGTERM_VIEW_STORAGE_KEY = 'hnstockview.longTermChartView';
+
+  type MainTab = 'multi-k' | 'long-term' | 'orderflow' | 'sector';
+  const mainTabs: Array<{ id: MainTab; label: string }> = [
+    { id: 'multi-k', label: '多 K' },
+    { id: 'long-term', label: '日线/月线' },
+    { id: 'orderflow', label: '买卖盘' },
+    { id: 'sector', label: '板块分析' }
+  ];
+  let activeTab: MainTab = 'multi-k';
+
+  function selectMainTab(tab: MainTab): void {
+    activeTab = tab;
+  }
 
   const paAnchorOptions: Array<{ value: PaAnchorMode; label: string; hint: string }> = [
     { value: 'auto', label: '自动高周期', hint: '按当前周期自动匹配更高级别波段（如 1m→1H/4H/30m）计算 Fib、关键位与趋势偏置' },
@@ -104,6 +119,52 @@
   const storedShowCvd = readStorage(SHOW_CVD_STORAGE_KEY);
   let showCvd = storedShowCvd === '' ? true : storedShowCvd === '1';
   let showSettingsMenu = false;
+  let copiedSnippet: 'mcp' | 'skill' | '' = '';
+  let copiedSnippetTimer: number | undefined;
+
+  const MCP_CONFIG_SNIPPET = JSON.stringify(
+    {
+      mcpServers: {
+        hnstockview: {
+          command: 'python3',
+          args: ['/Users/hahndev/HnStockView/scripts/hnstockview_mcp.py']
+        }
+      }
+    },
+    null,
+    2
+  );
+
+  const SKILL_INSTALL_SNIPPET = [
+    '# 本地只读高速接口（应用运行时可用）',
+    'http://127.0.0.1:60356',
+    '',
+    '# 项目级 Skill 路径',
+    '/Users/hahndev/HnStockView/.agents/skills/hnstockview-data/SKILL.md',
+    '',
+    '# 全局安装 Skill（可选）',
+    'ln -sfn /Users/hahndev/HnStockView/.agents/skills/hnstockview-data ~/.agents/skills/hnstockview-data'
+  ].join('\n');
+
+  async function copySnippet(kind: 'mcp' | 'skill', text: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand('copy');
+      document.body.removeChild(textarea);
+    }
+    copiedSnippet = kind;
+    if (copiedSnippetTimer !== undefined) window.clearTimeout(copiedSnippetTimer);
+    copiedSnippetTimer = window.setTimeout(() => {
+      copiedSnippet = '';
+    }, 1800);
+  }
 
   function selectCandleColorScheme(id: CandleColorSchemeId): void {
     candleColorScheme = id;
@@ -129,6 +190,44 @@
   let vwapSupportedForSelected = true;
   let symbol = readStorage(SYMBOL_STORAGE_KEY) || '588170';
   let normalizedSymbol = symbol.trim().toUpperCase();
+  let recentSymbols: string[] = loadRecentSymbols();
+
+  function loadRecentSymbols(): string[] {
+    try {
+      const parsed = JSON.parse(readStorage(RECENT_SYMBOLS_STORAGE_KEY) || '[]');
+      if (Array.isArray(parsed)) {
+        return parsed.filter((item): item is string => typeof item === 'string' && item.trim().length > 0).slice(0, 4);
+      }
+    } catch {
+    }
+    return ['588170', 'XAUUSD'];
+  }
+
+  function recordRecentSymbol(raw: string): void {
+    const clean = raw.trim().toUpperCase();
+    if (!clean) return;
+    const next = [clean, ...recentSymbols.filter((item) => item.toUpperCase() !== clean)].slice(0, 4);
+    recentSymbols = next;
+    writeStorage(RECENT_SYMBOLS_STORAGE_KEY, JSON.stringify(next));
+  }
+
+  function quickSwitchSymbol(target: string): void {
+    if (loading) return;
+    symbol = target;
+    if (demoMode) {
+      demoMarket = /^[A-Z]{6}$/.test(target.replace(/[^A-Z]/g, '')) || target.toUpperCase().startsWith('FX.') ? 'fx' : 'stock';
+      loadDemo();
+    } else {
+      void loadAnalysis();
+    }
+  }
+
+  $: alternateRecentSymbols = recentSymbols
+    .filter((item) => {
+      const upper = item.toUpperCase();
+      return upper !== symbol.trim().toUpperCase() && upper !== normalizedSymbol.toUpperCase();
+    })
+    .slice(0, 2);
   let auth: AuthStatus | null = null;
   let analysis: AnalysisPayload | null = null;
   let loading = false;
@@ -157,6 +256,9 @@
   let demoMarket: 'stock' | 'fx' = 'stock';
   let sectorDimension: SectorDimension = 'industry';
   let sectorData: SectorFlowResponse | null = null;
+  let marketIndices: MarketIndicesResponse | null = null;
+  let marketIndicesError = '';
+  let marketIndicesRequest = 0;
   let sectorSeries: SectorFlowSeriesResponse | null = null;
   let sectorDetail: SectorFlowDetail | null = null;
   let selectedSectorCode = '';
@@ -281,6 +383,7 @@
     } else {
       void loadSectorFlows();
       void loadSectorFlowSeriesData();
+      void loadMarketIndicesData();
       if (auth?.authenticated && !analysis && !loading) {
         noticeMessage = '检测到已授权账号，正在自动加载上次标的…';
         void loadAnalysis();
@@ -290,6 +393,7 @@
       if (!demoMode && !sectorLoading && !document.hidden) {
         void loadSectorFlows();
         void loadSectorFlowSeriesData();
+        void loadMarketIndicesData();
       }
     }, 60_000);
     clockTimer = window.setInterval(() => {
@@ -348,6 +452,9 @@
   }
 
   async function logout() {
+    if (!window.confirm('确定要清除本地富途授权吗？清除后需要重新授权才能拉取实时行情。')) {
+      return;
+    }
     auth = await clearAuth().catch(() => null);
     realtimeRunning = false;
     noticeMessage = '已清除本地授权。';
@@ -402,6 +509,7 @@
       analysis = await loadSymbolAnalysis(symbol);
       normalizedSymbol = analysis.symbol;
       writeStorage(SYMBOL_STORAGE_KEY, symbol.trim());
+      recordRecentSymbol(symbol.trim());
       writeStorage(TIMEFRAME_STORAGE_KEY, selectedTimeframe);
       resetTimeframeState(
         analysis,
@@ -465,6 +573,23 @@
     ensureHigherTimeframeChannelData(selectedTimeframe);
     void loadSectorFlows(true);
     void loadSectorFlowSeriesData();
+    void loadMarketIndicesData(true);
+  }
+
+  async function loadMarketIndicesData(force = false) {
+    const request = ++marketIndicesRequest;
+    try {
+      const response = demoMode
+        ? createDemoMarketIndices()
+        : await fetchMarketIndices(force);
+      if (request !== marketIndicesRequest) return;
+      marketIndices = response;
+      marketIndicesError = '';
+    } catch (error) {
+      if (request === marketIndicesRequest) {
+        marketIndicesError = String(error);
+      }
+    }
   }
 
   async function loadSectorFlows(force = false) {
@@ -595,6 +720,34 @@
   );
   $: timeframeCountdown = formatTimeframeCountdown(activeTimeframeCandles, selectedTimeframe, nowMs);
   $: activeSessionStats = sessionOpenStats(activeTimeframeCandles);
+  $: globalQuoteStats = (() => {
+    if (!analysis) return null;
+    const base = activeTimeframeConfig.subdaily && activeTimeframeCandles.length
+      ? activeTimeframeCandles
+      : timeframeCandles['1m']?.length
+        ? timeframeCandles['1m']
+        : timeframeCandles['5m']?.length
+          ? timeframeCandles['5m']
+          : analysis.minute_candles;
+    const ref = sessionOpenStats(base);
+    const price = (liveQuotePrice && liveQuotePrice > 0 ? liveQuotePrice : null)
+      ?? (liveOrderflow?.last_price && liveOrderflow.last_price > 0 ? liveOrderflow.last_price : null)
+      ?? ref?.close
+      ?? analysis.daily_candles.at(-1)?.close
+      ?? null;
+    if (price === null || !(price > 0)) return null;
+    const openPct = ref && ref.open > 0 ? ((price - ref.open) / ref.open) * 100 : null;
+    const previousClosePct = ref && ref.previousClose && ref.previousClose > 0
+      ? ((price - ref.previousClose) / ref.previousClose) * 100
+      : null;
+    return {
+      price,
+      open: ref?.open ?? null,
+      previousClose: ref?.previousClose ?? null,
+      openPct,
+      previousClosePct
+    };
+  })();
   $: dailyChartOverlays = analysis
     ? buildDailyOverlays(completedDailyCandles(analysis), overlayToggles)
     : { lines: [], markers: [] };
@@ -1662,23 +1815,36 @@
 
 <svelte:window on:keydown={handleWindowKeydown} />
 
-<main>
+<main class="app-shell">
   <header class="topbar">
-    <div>
-      <div class="eyebrow">Price Action / Order Flow</div>
+    <div class="brand-cluster">
+      <div class="eyebrow">PA / Order Flow</div>
       <h1>HnStockView</h1>
     </div>
+    <div class="main-tabs" role="tablist" aria-label="主功能页签">
+      {#each mainTabs as tab (tab.id)}
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === tab.id}
+          class:active={activeTab === tab.id}
+          on:click={() => selectMainTab(tab.id)}
+        >
+          {tab.label}
+        </button>
+      {/each}
+    </div>
     <div class="auth-cluster">
-      <span class:online={auth?.authenticated} class="auth-dot"></span>
-      <span>{auth?.message ?? '读取授权状态失败'}</span>
+      <span class:online={auth?.authenticated} class="auth-dot" title={auth?.message ?? '读取授权状态失败'}></span>
+      <span class="auth-text">{auth?.authenticated ? '已授权' : '未授权'}</span>
       {#if auth?.authenticated}
-        <button class="ghost" on:click={logout}>清除授权</button>
+        <button class="ghost compact-btn" on:click={logout}>清除授权</button>
       {:else}
-        <button class="primary" disabled={authorizing} on:click={authorize}>
-          {authorizing ? '等待浏览器授权…' : '授权富途账号'}
+        <button class="primary compact-btn" disabled={authorizing} on:click={authorize}>
+          {authorizing ? '授权中…' : '授权富途'}
         </button>
       {/if}
-      <button class="ghost" on:click={() => (showManualToken = !showManualToken)}>手动 Token</button>
+      <button class="ghost compact-btn" on:click={() => (showManualToken = !showManualToken)}>Token</button>
       <div class="settings-anchor">
         <button
           class="ghost settings-trigger"
@@ -1774,6 +1940,35 @@
                 </button>
               </div>
             </div>
+            <div class="settings-section">
+              <div class="settings-section-title">Harness 接入（MCP / Skill）</div>
+              <div class="settings-snippet">
+                <div class="settings-snippet-head">
+                  <span>MCP 配置</span>
+                  <button
+                    type="button"
+                    class="settings-copy-btn"
+                    on:click={() => void copySnippet('mcp', MCP_CONFIG_SNIPPET)}
+                  >
+                    {copiedSnippet === 'mcp' ? '已复制' : '复制'}
+                  </button>
+                </div>
+                <pre class="settings-snippet-code">{MCP_CONFIG_SNIPPET}</pre>
+              </div>
+              <div class="settings-snippet">
+                <div class="settings-snippet-head">
+                  <span>Skill / 本地接口</span>
+                  <button
+                    type="button"
+                    class="settings-copy-btn"
+                    on:click={() => void copySnippet('skill', SKILL_INSTALL_SNIPPET)}
+                  >
+                    {copiedSnippet === 'skill' ? '已复制' : '复制'}
+                  </button>
+                </div>
+                <pre class="settings-snippet-code">{SKILL_INSTALL_SNIPPET}</pre>
+              </div>
+            </div>
           </div>
         {/if}
       </div>
@@ -1787,789 +1982,830 @@
     </section>
   {/if}
 
-  <section class="control-panel">
+  <section class="control-strip">
     <div class="symbol-box">
-      <label for="symbol">标的代码</label>
       <div class="symbol-input-row">
         <input
           id="symbol"
           bind:value={symbol}
           on:blur={normalizeInput}
+          on:keydown={(e) => {
+            if (e.key === 'Enter') void loadAnalysis();
+          }}
           placeholder="588170、SH.588170 或 XAUUSD"
           spellcheck="false"
         />
-        <div class="normalized">{normalizedSymbol}</div>
+        <div class="normalized" title="支持 A 股 / ETF 与 FX 外汇贵金属">{normalizedSymbol}</div>
       </div>
-      <div class="hint">支持 A 股 / ETF 与 FX 外汇贵金属；XAUUSD 自动识别为 FX.XAUUSD</div>
     </div>
     <div class="actions">
-      <button class="primary large" disabled={loading} on:click={loadAnalysis}>
-        {loading ? '加载分析中…' : '加载并分析'}
+      <button class="primary compact-action" disabled={loading} on:click={loadAnalysis}>
+        {loading ? '加载中…' : '加载并分析'}
       </button>
-      <button class="large" on:click={loadDemo}>演示数据</button>
-      <button class="large realtime" class:stop={realtimeRunning} on:click={toggleRealtime}>
+      <button class="compact-action" on:click={loadDemo}>演示数据</button>
+      <button class="compact-action realtime" class:stop={realtimeRunning} on:click={toggleRealtime}>
         {realtimeRunning ? '停止实时' : '启动实时'}
       </button>
+      {#if alternateRecentSymbols.length}
+        <div class="recent-symbols" aria-label="历史标的">
+          {#each alternateRecentSymbols as item (item)}
+            <button
+              type="button"
+              class="recent-symbol-chip"
+              disabled={loading}
+              title={`快速切换到 ${item}`}
+              on:click={() => quickSwitchSymbol(item)}
+            >
+              {item}
+            </button>
+          {/each}
+        </div>
+      {/if}
     </div>
+    {#if analysis}
+      <div class="overall-inline" title={analysis.summary.join('\n')}>
+        {#if globalQuoteStats}
+          <div class="global-quote-box" title={globalQuoteStats.previousClose ? `昨收 ${displayPrice(globalQuoteStats.previousClose)}` : '暂无昨收基准'}>
+            <strong class="global-quote-price {signedClass(globalQuoteStats.previousClosePct)}">
+              {displayPrice(globalQuoteStats.price)}
+            </strong>
+            <div class="global-quote-deltas">
+              {#if globalQuoteStats.previousClosePct !== null}
+                <em class={signedClass(globalQuoteStats.previousClosePct)}>昨 {globalQuoteStats.previousClosePct >= 0 ? '+' : ''}{globalQuoteStats.previousClosePct.toFixed(2)}%</em>
+              {/if}
+            </div>
+          </div>
+        {/if}
+        <div class="overall-inline-meta">
+          <strong>{analysis.display_name ?? analysis.symbol}</strong>
+          <span>{analysis.symbol} · {formatTime(analysis.generated_at)}{forexMode ? ' · FX模式' : ''}</span>
+        </div>
+        <div class="overall-inline-score {scoreClass(analysis.overall_score)}">
+          <b>{analysis.overall_score.toFixed(1)}</b>
+          <em>{analysis.overall_state}</em>
+        </div>
+      </div>
+    {:else}
+      <div class="overall-inline empty">
+        <span class="subdued">输入代码加载行情，或切换演示数据 / 板块分析</span>
+      </div>
+    {/if}
   </section>
 
   {#if errorMessage}
-    <div class="message error">{errorMessage}</div>
+    <div class="message error compact-message">
+      <span>{errorMessage}</span>
+      <button type="button" class="msg-close" aria-label="关闭" on:click={() => (errorMessage = '')}>×</button>
+    </div>
   {/if}
   {#if noticeMessage}
-    <div class="message notice">{noticeMessage}</div>
+    <div class="message notice compact-message">
+      <span>{noticeMessage}</span>
+      <button type="button" class="msg-close" aria-label="关闭" on:click={() => (noticeMessage = '')}>×</button>
+    </div>
   {/if}
 
-  {#if analysis}
-    <section class="overall-panel">
-      <div>
-        <div class="eyebrow">综合判断</div>
-        <h2>{analysis.display_name ?? analysis.symbol}</h2>
-        <div class="subdued">{analysis.symbol} · {formatTime(analysis.generated_at)} 更新</div>
-      </div>
-      <div class="overall-score {scoreClass(analysis.overall_score)}">
-        <div class="score-number">{analysis.overall_score.toFixed(1)}</div>
-        <div class="score-label">{analysis.overall_state}</div>
-      </div>
-      <div class="summary-list">
-        {#each analysis.summary as line}
-          <div>{line}</div>
-        {/each}
-        {#if forexMode}
-          <div class="subdued">外汇 / 贵金属模式：无成交量、逐笔与资金流；分析以多周期价格行为为主。</div>
-        {/if}
-      </div>
-    </section>
-
-    <div class="dashboard-grid timeframe-grid">
-      <section class="panel chart-panel wide" id="intraday-section">
-        <div class="panel-header">
-          <div>
-            <div class="eyebrow">Multi-timeframe Price Action</div>
-            <h3>{activeTimeframeConfig.label} K 线</h3>
-          </div>
-          <div class="intraday-header-tools">
-            <button type="button" class="mini-action" disabled={timeframeLoading[selectedTimeframe] || demoMode} on:click={refreshSelectedTimeframe}>
-              {timeframeLoading[selectedTimeframe] ? '刷新中…' : '刷新'}
+  <div class="tab-workspace">
+    {#if activeTab === 'sector'}
+      <section class="panel sector-flow-panel tab-pane">
+        <div class="sector-top-bar">
+          <div class="sector-title-group">
+            <h3>板块资金流向</h3>
+            <div class="segmented">
+              <button type="button" class:active={sectorDimension === 'industry'} on:click={() => switchSectorDimension('industry')}>行业</button>
+              <button type="button" class:active={sectorDimension === 'concept'} on:click={() => switchSectorDimension('concept')}>概念</button>
+            </div>
+            <button type="button" class="mini-action" disabled={sectorLoading} on:click={() => { void loadSectorFlows(true); void loadSectorFlowSeriesData(); void loadMarketIndicesData(true); }}>
+              {sectorLoading ? '刷新中…' : '刷新'}
             </button>
-            {#if timeframeAnalysis}
-              <div class="pill {scoreClass(timeframeAnalysis.score)}">{timeframeAnalysis.state} · {timeframeAnalysis.score}</div>
-            {:else}
-              <div class="pill neutral">{timeframeAnalysisPending ? 'PA 分析中…' : '等待数据'}</div>
-            {/if}
+          </div>
+          <div class="sector-toolbar-inline">
+            <input bind:value={sectorSearch} placeholder="搜索板块 / 代码 / 领涨股" spellcheck="false" />
+            <button type="button" class="sort-toggle" on:click={() => (sectorSortAscending = !sectorSortAscending)}>
+              净额 {sectorSortAscending ? '↑' : '↓'}
+            </button>
+            <span class="subdued">{sectorData ? `${visibleSectors.length}/${sectorData.count}` : '--'}</span>
           </div>
         </div>
-        <div class="timeframe-strip" aria-label="K 线周期一览">
-          {#each timeframeGroups as group}
-            <div class="timeframe-group">
-              <span>{group.label}</span>
-              {#each group.items as item}
-                <button
-                  type="button"
-                  class:active={selectedTimeframe === item.key}
-                  class:loading={timeframeLoading[item.key]}
-                  title={`${item.label} K 线；${item.pushPeriod ? '已接入实时推送，首次选择才请求 REST' : '秒级按需低频刷新，避免频繁调用 API'}`}
-                  on:click={() => selectTimeframe(item.key)}
-                >
-                  {item.shortLabel}
-                  {#if timeframeNetworkLoaded[item.key]}<i></i>{/if}
-                </button>
+
+        {#if marketIndices?.indices.length}
+          <div class="market-indices-strip" aria-label="主要指数行情">
+            <div class="index-group">
+              <span class="index-group-label">A股</span>
+              {#each marketIndices.indices.filter((idx) => idx.group === 'cn') as idx (idx.code)}
+                <div class="index-chip" title={`${idx.name} (${idx.code})`}>
+                  <span class="index-name">{idx.name}</span>
+                  <strong>{idx.price.toFixed(2)}</strong>
+                  <em class={signedClass(idx.change_pct)}>{idx.change_pct >= 0 ? '+' : ''}{idx.change_pct.toFixed(2)}%</em>
+                </div>
               {/each}
             </div>
-          {/each}
-        </div>
-        <CandleChart
-          candles={activeTimeframeCandles}
-          height={430}
-          intraday={activeTimeframeConfig.subdaily}
-          overlays={timeframeChartOverlays.lines}
-          markers={timeframeChartOverlays.markers}
-          visibleBars={activeTimeframeConfig.visibleBars}
-          resetKey={`${analysis.symbol}-${selectedTimeframe}`}
-          countdownText={activeTimeframeConfig.subdaily ? timeframeCountdown : ''}
-          orderBook={activeTimeframeConfig.subdaily && orderBookSupported ? liveOrderBook : null}
-          multiDayVolume={volumeSupported && activeTimeframeConfig.subdaily}
-          showVolume={volumeSupported}
-          priceDigits={priceDigits}
-          symbol={analysis.symbol}
-          reserveOrderBookSpace={activeTimeframeConfig.subdaily && orderBookSupported}
-          showSessionOpenLine={activeTimeframeConfig.subdaily && (overlayToggles['5m:session-open'] ?? false)}
-          showPreviousCloseLine={activeTimeframeConfig.subdaily && (overlayToggles['5m:prev-close'] ?? false)}
-          secondsVisible={isSubminuteTimeframe(selectedTimeframe)}
-          viewScaleKey={`${analysis.symbol}-${selectedTimeframe}`}
-          livePrice={liveQuotePrice}
-          colorScheme={candleColorScheme}
-          rightOverlayMode={rightOverlayMode}
-          showCvd={showCvd}
-          orderflow={liveOrderflow}
-          onNearLeftEdge={() => void loadEarlierTimeframeHistory()}
-        />
-        {#if activeTimeframeConfig.subdaily && rightOverlayMode === 'orderbook'}
-          {#if !orderBookSupported}
-            <div class="book-inline-status">该市场不提供盘口 / 逐笔委托数据；K 线仍通过 WebSocket 实时更新。</div>
-          {:else if orderBookError}
-            <div class="inline-warning">{orderBookError}</div>
-          {:else if !liveOrderBook}
-            <div class="book-inline-status">等待买一 / 卖一盘口数据；获取成功后会直接叠加到 K 线右侧。</div>
-          {/if}
-        {/if}
-        {#if timeframeErrors[selectedTimeframe]}
-          <div class="inline-warning">{timeframeErrors[selectedTimeframe]}</div>
-        {:else if !timeframeLoading[selectedTimeframe] && activeTimeframeCandles.length === 0}
-          <div class="book-inline-status">该周期暂无数据；秒级 K 线取决于市场、品类和行情权限。已加载周期只缓存当前标的，切换时不会重复请求。</div>
-        {/if}
-        {#if timeframeAnalysis}
-          <div class="pa-dynamic-zone">
-            <div class="pa-dynamic-col">
-              <h4>证据</h4>
-              <ul>{#each timeframeAnalysis.evidence as item}<li>{item}</li>{/each}</ul>
+            <div class="index-group">
+              <span class="index-group-label">日韩</span>
+              {#each marketIndices.indices.filter((idx) => idx.group === 'jk') as idx (idx.code)}
+                <div class="index-chip" title={`${idx.name} (${idx.code})${idx.updated_at_text ? ` · ${idx.updated_at_text}` : ''}`}>
+                  <span class="index-name">{idx.name}</span>
+                  <strong>{idx.price.toFixed(2)}</strong>
+                  <em class={signedClass(idx.change_pct)}>{idx.change_pct >= 0 ? '+' : ''}{idx.change_pct.toFixed(2)}%</em>
+                </div>
+              {/each}
             </div>
-            {#if timeframeAnalysis.risks.length}
-              <div class="pa-dynamic-col">
-                <h4>风险</h4>
-                <ul class="risk">{#each timeframeAnalysis.risks as item}<li>{item}</li>{/each}</ul>
-              </div>
-            {/if}
           </div>
+        {:else if marketIndicesError}
+          <div class="subdued">指数行情暂不可用：{marketIndicesError}</div>
+        {/if}
+
+        {#if sectorError}
+          <div class="message error sector-message compact-message"><span>{sectorError}</span></div>
+        {/if}
+
+        {#if sectorData}
+          <div class="sector-summary">
+            <div><span>净流入 / 净流出</span><strong><span class="positive">{sectorPositiveCount}</span> / <span class="negative">{sectorNegativeCount}</span></strong></div>
+            <div><span>榜单净额合计</span><strong class={signedClass(sectorNetTotal)}>{formatAmount(sectorNetTotal)}</strong></div>
+            <div><span>最强板块</span><strong>{strongestSector ? `${strongestSector.name} ${formatAmount(strongestSector.net_inflow)}` : '--'}</strong></div>
+            <div><span>最弱板块</span><strong>{weakestSector ? `${weakestSector.name} ${formatAmount(weakestSector.net_inflow)}` : '--'}</strong></div>
+            <div><span>抓取时间</span><strong>{formatTime(sectorData.generated_at)}</strong></div>
+          </div>
+
+          <div class="sector-layout-3col">
+            <div id="sector-series" class="sector-series-block">
+              <div class="sector-series-head">
+                <div>
+                  <h4>全板块分钟净额走势</h4>
+                  <span>每 1m 采样 · 极端值对数压缩</span>
+                </div>
+                {#if sectorSeries}<em>{formatTime(sectorSeries.last_time_ms)}</em>{/if}
+              </div>
+              {#if sectorSeries}
+                <SectorFlowLines data={sectorSeries} compact={true} />
+              {:else if sectorSeriesError}
+                <div class="empty-state sector-empty">{sectorSeriesError}</div>
+              {:else}
+                <div class="empty-state sector-empty">正在读取板块分钟资金序列…</div>
+              {/if}
+            </div>
+
+            <div class="sector-table-wrap">
+              <div class="sector-row sector-head">
+                <span>板块</span>
+                <span>均涨跌</span>
+                <span>资金净额</span>
+                <span>净占比</span>
+                <span>领涨股</span>
+              </div>
+              <div class="sector-table">
+                {#if visibleSectors.length === 0}
+                  <div class="empty-state sector-empty">没有匹配的板块</div>
+                {/if}
+                {#each visibleSectors as item (item.code)}
+                  <button
+                    type="button"
+                    class="sector-row sector-select-row"
+                    class:selected={item.code === selectedSectorCode}
+                    on:click={() => void selectSector(item.code)}
+                  >
+                    <span class="sector-name"><strong>{item.name}</strong><em>{item.code}</em></span>
+                    <span class={signedClass(item.avg_change_pct)}>{formatPercent(item.avg_change_pct)}</span>
+                    <strong class={signedClass(item.net_inflow)}>{formatAmount(item.net_inflow)}</strong>
+                    <span class={signedClass(item.net_inflow_ratio_pct)}>{formatPercent(item.net_inflow_ratio_pct, 1)}</span>
+                    <span class="sector-leader">
+                      {#if item.leader_name}
+                        {item.leader_name}<em class={signedClass(item.leader_change_pct)}>{formatPercent(item.leader_change_pct, 1)}</em>
+                      {:else}
+                        --
+                      {/if}
+                    </span>
+                  </button>
+                {/each}
+              </div>
+            </div>
+
+            <aside class="sector-detail">
+              <div class="sector-detail-head">
+                <div>
+                  <div class="eyebrow">Selected Sector</div>
+                  <h3>{selectedSector?.name ?? '未选择板块'}</h3>
+                  <div class="subdued">{selectedSector?.code ?? selectedSectorCode}</div>
+                </div>
+                {#if selectedSector}
+                  <strong class={signedClass(selectedSector.net_inflow)}>{formatAmount(selectedSector.net_inflow)}</strong>
+                {/if}
+              </div>
+
+              {#if sectorDetailLoading}
+                <div class="empty-state sector-detail-empty">正在加载成分股 Top5…</div>
+              {:else if sectorDetail}
+                <div class="top-flow-grid">
+                  <div class="top-flow-group">
+                    <h4>买方净流入 Top5</h4>
+                    {#if sectorDetail.top_inflow.length === 0}
+                      <div class="subdued">暂无数据</div>
+                    {/if}
+                    {#each sectorDetail.top_inflow as stock (stock.symbol)}
+                      <div class="stock-flow-row">
+                        <div class="stock-flow-title"><strong>{stock.name}</strong><span>{stock.symbol}</span></div>
+                        <div class="stock-flow-main">
+                          <strong class={signedClass(stock.net_inflow)}>{formatAmount(stock.net_inflow)}</strong>
+                          <span>{stock.price?.toFixed(2) ?? '--'} · <em class={signedClass(stock.change_pct)}>{formatPercent(stock.change_pct, 1)}</em></span>
+                        </div>
+                        <div class="stock-flow-meta">
+                          <span>净占比 {formatPercent(stock.net_inflow_ratio_pct, 1)}</span>
+                          <span>特大 {formatAmount(stock.extra_large_net_inflow)}</span>
+                        </div>
+                        <div class="stock-flow-meta">
+                          <span>入 {formatAmount(stock.inflow_amount)}</span>
+                          <span>出 {formatAmount(stock.outflow_amount)}</span>
+                        </div>
+                      </div>
+                    {/each}
+                  </div>
+
+                  <div class="top-flow-group">
+                    <h4>卖方净流出 Top5</h4>
+                    {#if sectorDetail.top_outflow.length === 0}
+                      <div class="subdued">暂无数据</div>
+                    {/if}
+                    {#each sectorDetail.top_outflow as stock (stock.symbol)}
+                      <div class="stock-flow-row">
+                        <div class="stock-flow-title"><strong>{stock.name}</strong><span>{stock.symbol}</span></div>
+                        <div class="stock-flow-main">
+                          <strong class={signedClass(stock.net_inflow)}>{formatAmount(stock.net_inflow)}</strong>
+                          <span>{stock.price?.toFixed(2) ?? '--'} · <em class={signedClass(stock.change_pct)}>{formatPercent(stock.change_pct, 1)}</em></span>
+                        </div>
+                        <div class="stock-flow-meta">
+                          <span>净占比 {formatPercent(stock.net_inflow_ratio_pct, 1)}</span>
+                          <span>特大 {formatAmount(stock.extra_large_net_inflow)}</span>
+                        </div>
+                        <div class="stock-flow-meta">
+                          <span>入 {formatAmount(stock.inflow_amount)}</span>
+                          <span>出 {formatAmount(stock.outflow_amount)}</span>
+                        </div>
+                      </div>
+                    {/each}
+                  </div>
+                </div>
+              {:else}
+                <div class="empty-state sector-detail-empty">选择一个板块后显示买卖两侧 Top5。</div>
+              {/if}
+            </aside>
+          </div>
+          <div class="sector-footer-note">
+            数据源：{sectorData.source} · 约每 60 秒自动刷新 · 新浪与富途的“主力”划分口径可能不同
+          </div>
+        {:else if sectorLoading}
+          <div class="empty-state sector-empty">正在加载板块资金流向…</div>
+        {:else}
+          <div class="empty-state sector-empty">板块资金流向暂不可用。</div>
         {/if}
       </section>
-
-      <aside class="panel analysis-panel">
-        <div class="panel-header compact">
-          <h3>{activeTimeframeConfig.label}价格行为</h3>
-          <span class="confidence">{timeframeOverlayPending || timeframeAnalysisPending ? '异步分析中' : `置信度 ${timeframeAnalysis?.confidence ?? '--'}`}</span>
-        </div>
-        {#if timeframeAnalysis}
-          <div class="pa-mtf-summary">
-            <div class="pa-mtf-row">
-              <span>高周期背景</span>
-              <strong>
-                {timeframeAnalysis.htf_context ?? '当前周期独立评估'}
-                {#if timeframeAnalysis.alignment === 'aligned'}
-                  <em class="pa-align-badge aligned">大小周期共振</em>
-                {:else if timeframeAnalysis.alignment === 'counter'}
-                  <em class="pa-align-badge counter">大小周期冲突</em>
-                {/if}
-              </strong>
+    {:else if !analysis}
+      <section class="welcome panel tab-pane">
+        <h2>从 588170 或 XAUUSD 开始验证</h2>
+        <p>先授权富途账号，输入 A 股 / ETF 代码或 XAUUSD 等外汇贵金属代码，然后点击“加载并分析”。也可以点击“演示数据”或切换到“板块分析”。</p>
+      </section>
+    {:else if activeTab === 'multi-k'}
+      <div class="dashboard-grid timeframe-grid tab-pane">
+        <section class="panel chart-panel wide" id="intraday-section">
+          <div class="panel-header compact-header">
+            <div class="panel-title-inline">
+              <h3>{activeTimeframeConfig.label} K 线</h3>
+              <span class="subdued">Multi-timeframe PA</span>
             </div>
-            {#if timeframeAnalysis.key_location}
-              <div class="pa-mtf-row">
-                <span>关键位置</span>
-                <strong>{timeframeAnalysis.key_location}</strong>
-              </div>
-            {/if}
-            {#if timeframeAnalysis.ltf_trigger}
-              <div class="pa-mtf-row">
-                <span>本级执行</span>
-                <strong>{timeframeAnalysis.ltf_trigger}</strong>
-              </div>
-            {/if}
+            <div class="intraday-header-tools">
+              <button type="button" class="mini-action" disabled={timeframeLoading[selectedTimeframe] || demoMode} on:click={refreshSelectedTimeframe}>
+                {timeframeLoading[selectedTimeframe] ? '刷新中…' : '刷新'}
+              </button>
+              {#if timeframeAnalysis}
+                <div class="pill {scoreClass(timeframeAnalysis.score)}">{timeframeAnalysis.state} · {timeframeAnalysis.score}</div>
+              {:else}
+                <div class="pill neutral">{timeframeAnalysisPending ? 'PA 分析中…' : '等待数据'}</div>
+              {/if}
+            </div>
           </div>
-          <div class="metric-grid">
-            <div><span>本级结构</span><strong>{timeframeAnalysis.structure}</strong></div>
-            <div>
-              <span>收盘 / 较开盘 / 较昨收</span>
-              <strong class="session-price-metric">
-                <span>{displayPrice(activeSessionStats?.close ?? timeframeAnalysis.close)}</span>
-                {#if activeSessionStats && activeTimeframeConfig.subdaily}
-                  <em class={signedClass(activeSessionStats.openPct)}>开 {activeSessionStats.openPct >= 0 ? '+' : ''}{activeSessionStats.openPct.toFixed(2)}%</em>
-                  {#if activeSessionStats.previousClosePct !== null}
+          <div class="timeframe-strip" aria-label="K 线周期一览">
+            {#each timeframeGroups as group}
+              <div class="timeframe-group">
+                <span>{group.label}</span>
+                {#each group.items as item}
+                  <button
+                    type="button"
+                    class:active={selectedTimeframe === item.key}
+                    class:loading={timeframeLoading[item.key]}
+                    title={`${item.label} K 线；${item.pushPeriod ? '已接入实时推送，首次选择才请求 REST' : '秒级按需低频刷新，避免频繁调用 API'}`}
+                    on:click={() => selectTimeframe(item.key)}
+                  >
+                    {item.shortLabel}
+                    {#if timeframeNetworkLoaded[item.key]}<i></i>{/if}
+                  </button>
+                {/each}
+              </div>
+            {/each}
+          </div>
+          {#key analysis.symbol}
+          <CandleChart
+            candles={activeTimeframeCandles}
+            height={260}
+            fillHeight={true}
+            intraday={activeTimeframeConfig.subdaily}
+            overlays={timeframeChartOverlays.lines}
+            markers={timeframeChartOverlays.markers}
+            visibleBars={activeTimeframeConfig.visibleBars}
+            resetKey={`${analysis.symbol}-${selectedTimeframe}`}
+            countdownText={activeTimeframeConfig.subdaily ? timeframeCountdown : ''}
+            orderBook={activeTimeframeConfig.subdaily && orderBookSupported ? liveOrderBook : null}
+            multiDayVolume={volumeSupported && activeTimeframeConfig.subdaily}
+            showVolume={volumeSupported}
+            priceDigits={priceDigits}
+            symbol={analysis.symbol}
+            reserveOrderBookSpace={activeTimeframeConfig.subdaily && orderBookSupported}
+            showSessionOpenLine={activeTimeframeConfig.subdaily && (overlayToggles['5m:session-open'] ?? false)}
+            showPreviousCloseLine={activeTimeframeConfig.subdaily && (overlayToggles['5m:prev-close'] ?? false)}
+            secondsVisible={isSubminuteTimeframe(selectedTimeframe)}
+            viewScaleKey={`${analysis.symbol}-${selectedTimeframe}`}
+            livePrice={liveQuotePrice}
+            colorScheme={candleColorScheme}
+            rightOverlayMode={rightOverlayMode}
+            showCvd={showCvd}
+            orderflow={liveOrderflow}
+            onNearLeftEdge={() => void loadEarlierTimeframeHistory()}
+          />
+          {/key}
+          {#if activeTimeframeConfig.subdaily && rightOverlayMode === 'orderbook'}
+            {#if !orderBookSupported}
+              <div class="book-inline-status">该市场不提供盘口 / 逐笔委托数据；K 线仍通过 WebSocket 实时更新。</div>
+            {:else if orderBookError}
+              <div class="inline-warning">{orderBookError}</div>
+            {:else if !liveOrderBook}
+              <div class="book-inline-status">等待买一 / 卖一盘口数据；获取成功后会直接叠加到 K 线右侧。</div>
+            {/if}
+          {/if}
+          {#if timeframeErrors[selectedTimeframe]}
+            <div class="inline-warning">{timeframeErrors[selectedTimeframe]}</div>
+          {:else if !timeframeLoading[selectedTimeframe] && activeTimeframeCandles.length === 0}
+            <div class="book-inline-status">该周期暂无数据；秒级 K 线取决于市场、品类和行情权限。已加载周期只缓存当前标的，切换时不会重复请求。</div>
+          {/if}
+          {#if timeframeAnalysis}
+            <div class="pa-dynamic-zone">
+              <div class="pa-dynamic-col">
+                <h4>证据</h4>
+                <ul>{#each timeframeAnalysis.evidence as item}<li>{item}</li>{/each}</ul>
+              </div>
+              {#if timeframeAnalysis.risks.length}
+                <div class="pa-dynamic-col">
+                  <h4>风险</h4>
+                  <ul class="risk">{#each timeframeAnalysis.risks as item}<li>{item}</li>{/each}</ul>
+                </div>
+              {/if}
+            </div>
+          {/if}
+        </section>
+
+        <aside class="panel analysis-panel">
+          <div class="panel-header compact">
+            <h3>{activeTimeframeConfig.label}价格行为</h3>
+            <span class="confidence">{timeframeOverlayPending || timeframeAnalysisPending ? '异步分析中' : `置信度 ${timeframeAnalysis?.confidence ?? '--'}`}</span>
+          </div>
+          {#if timeframeAnalysis}
+            <div class="pa-mtf-summary">
+              <div class="pa-mtf-row">
+                <span>高周期背景</span>
+                <strong>
+                  {timeframeAnalysis.htf_context ?? '当前周期独立评估'}
+                  {#if timeframeAnalysis.alignment === 'aligned'}
+                    <em class="pa-align-badge aligned">大小周期共振</em>
+                  {:else if timeframeAnalysis.alignment === 'counter'}
+                    <em class="pa-align-badge counter">大小周期冲突</em>
+                  {/if}
+                </strong>
+              </div>
+              {#if timeframeAnalysis.key_location}
+                <div class="pa-mtf-row">
+                  <span>关键位置</span>
+                  <strong>{timeframeAnalysis.key_location}</strong>
+                </div>
+              {/if}
+              {#if timeframeAnalysis.ltf_trigger}
+                <div class="pa-mtf-row">
+                  <span>本级执行</span>
+                  <strong>{timeframeAnalysis.ltf_trigger}</strong>
+                </div>
+              {/if}
+            </div>
+            <div class="metric-grid">
+              <div><span>本级结构</span><strong>{timeframeAnalysis.structure}</strong></div>
+              <div>
+                <span>收盘 / 较昨收</span>
+                <strong class="session-price-metric">
+                  <span>{displayPrice(activeSessionStats?.close ?? timeframeAnalysis.close)}</span>
+                  {#if activeSessionStats && activeTimeframeConfig.subdaily && activeSessionStats.previousClosePct !== null}
                     <em class={signedClass(activeSessionStats.previousClosePct)}>昨 {activeSessionStats.previousClosePct >= 0 ? '+' : ''}{activeSessionStats.previousClosePct.toFixed(2)}%</em>
                   {/if}
-                {/if}
-              </strong>
-            </div>
-            {#if vwapSupportedForSelected}
-              <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:vwap']} on:click={() => toggleOverlay('5m:vwap')}>
-                <span>日内 VWAP · 点击画线</span><strong>{displayPrice(timeframeAnalysis.vwap)}</strong>
-              </button>
-              <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:vwap']} on:click={() => toggleOverlay('5m:vwap')}>
-                <span>偏离 VWAP · 点击画线</span><strong class={signedClass(timeframeAnalysis.vwap_distance_pct)}>{formatPercent(timeframeAnalysis.vwap_distance_pct)}</strong>
-              </button>
-            {:else if activeTimeframeConfig.subdaily && !volumeSupported}
-              <div><span>VWAP / 量能</span><strong>不适用</strong></div>
-            {/if}
-            <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:fibonacci']} on:click={() => toggleOverlay('5m:fibonacci')}>
-              <span>Fib 波段 · 点击画线</span><strong>{timeframeAnalysis.active_fib_summary ?? '无显著波段'}</strong>
-            </button>
-            <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:ma']} on:click={() => toggleOverlay('5m:ma')}>
-              <span>EMA20 / EMA50 · 点击画线</span><strong>{displayPrice(timeframeAnalysis.ma_fast)} / {displayPrice(timeframeAnalysis.ma_slow)}</strong>
-            </button>
-            {#if volumeSupported}
-              <div><span>量能比</span><strong>{timeframeAnalysis.volume_ratio?.toFixed(2) ?? '--'}x</strong></div>
-            {/if}
-            <div>
-              <span>RSI14 / ATR</span>
-              <strong>{timeframeAnalysis.rsi14?.toFixed(1) ?? '--'}{timeframeAnalysis.atr_pct ? ` · ${timeframeAnalysis.atr_pct.toFixed(2)}%` : ''}</strong>
-            </div>
-            <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:range']} on:click={() => toggleOverlay('5m:range')}>
-              <span>关键高低点 · 点击画线</span>
-              <strong>{timeframeAnalysis.key_level_status ?? (timeframeAnalysis.breakout ? '突破' : timeframeAnalysis.breakdown ? '跌破' : '区间内')}</strong>
-            </button>
-          </div>
-        {:else}
-          <div class="empty-state pa-loading">
-            {activeTimeframeCandles.length ? '正在异步计算多周期 PA 结构…' : '等待当前周期 K 线数据…'}
-          </div>
-        {/if}
-        <div class="overlay-control-row">
-          <span>结构源</span>
-          {#each paAnchorOptions as option}
-            <button
-              type="button"
-              class:active={paAnchorMode === option.value}
-              title={option.hint}
-              on:click={() => setPaAnchorMode(option.value)}
-            >
-              {option.label}
-            </button>
-          {/each}
-        </div>
-        <div class="overlay-control-row">
-          <span>自动标记</span>
-          <button type="button" class:active={overlayToggles['5m:triangle']} on:click={() => toggleOverlay('5m:triangle')}>三角</button>
-          <button type="button" class:active={overlayToggles['5m:channel']} on:click={() => toggleOverlay('5m:channel')}>通道</button>
-          <button type="button" class:active={overlayToggles['5m:fibonacci']} on:click={() => toggleOverlay('5m:fibonacci')}>斐波那契</button>
-          <button type="button" class:active={overlayToggles['5m:pa']} on:click={() => toggleOverlay('5m:pa')}>PA标注</button>
-          <button type="button" class:active={overlayToggles['5m:compact-labels']} on:click={() => toggleOverlay('5m:compact-labels')} title="保留关键标记，隐藏重复或低优先级文字">简洁</button>
-          <PriceActionHelp />
-        </div>
-        <div class="overlay-control-row">
-          <span>参考线</span>
-          <button type="button" class:active={overlayToggles['5m:session-open']} on:click={() => toggleOverlay('5m:session-open')}>开盘价</button>
-          <button type="button" class:active={overlayToggles['5m:prev-close']} on:click={() => toggleOverlay('5m:prev-close')}>昨收价</button>
-        </div>
-        <div class="overlay-control-row">
-          <span>筹码/量流</span>
-          {#each RIGHT_OVERLAY_OPTIONS as option (option.id)}
-            <button
-              type="button"
-              class:active={rightOverlayMode === option.id}
-              title={option.desc}
-              on:click={() => selectRightOverlayMode(option.id)}
-            >
-              {option.name}
-            </button>
-          {/each}
-          <button
-            type="button"
-            class:active={showCvd}
-            title="在成交量区叠加累计量价净差 CVD 曲线"
-            on:click={toggleShowCvd}
-          >
-            CVD
-          </button>
-        </div>
-        <div class="subdued overlay-pending" class:overlay-pending-hidden={!timeframeOverlayPending}>PA 标注异步计算中，切换周期不会阻塞界面。</div>
-      </aside>
-    </div>
-
-    <section class="quant-grid">
-      <div class="panel quant-chart-panel">
-        <div class="panel-header">
-          <div>
-            <div class="eyebrow">Long-term Structure</div>
-            <h3>{longTermChartView === 'daily' ? '日线技术 / 量化分析' : '月线历史 K 线'}</h3>
-          </div>
-          <div class="longterm-view-tools">
-            <div class="longterm-view-switch" role="tablist" aria-label="中长线图表周期">
-              <button type="button" class:active={longTermChartView === 'daily'} on:click={() => setLongTermChartView('daily')}>日线</button>
-              <button type="button" class:active={longTermChartView === 'monthly'} on:click={() => setLongTermChartView('monthly')}>月线</button>
-            </div>
-            {#if longTermChartView === 'daily'}
-              <div class="pill {scoreClass(analysis.quant.direction_score)}">
-                {analysis.quant.regime} · 方向 {analysis.quant.direction_score}
+                </strong>
               </div>
-            {:else}
-              <div class="pill {scoreClass(analysis.monthly.score)}">{analysis.monthly.trend} · {analysis.monthly.score}</div>
-            {/if}
-          </div>
-        </div>
-        {#if longTermChartView === 'daily'}
-          {#if analysis.quant.available && completedDailyCandles(analysis).length}
-            {#key `daily-${analysis.symbol}`}
-              <CandleChart
-                candles={completedDailyCandles(analysis)}
-                height={400}
-                intraday={false}
-                overlays={dailyChartOverlays.lines}
-                markers={dailyChartOverlays.markers}
-                showVolume={volumeSupported}
-                priceDigits={priceDigits}
-                symbol={analysis.symbol}
-                viewScaleKey={`${analysis.symbol}-quant-daily`}
-                colorScheme={candleColorScheme}
-                rightOverlayMode={rightOverlayMode === 'orderbook' ? 'off' : rightOverlayMode}
-                showCvd={showCvd}
-              />
-            {/key}
+              {#if vwapSupportedForSelected}
+                <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:vwap']} on:click={() => toggleOverlay('5m:vwap')}>
+                  <span>日内 VWAP · 点击画线</span><strong>{displayPrice(timeframeAnalysis.vwap)}</strong>
+                </button>
+                <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:vwap']} on:click={() => toggleOverlay('5m:vwap')}>
+                  <span>偏离 VWAP · 点击画线</span><strong class={signedClass(timeframeAnalysis.vwap_distance_pct)}>{formatPercent(timeframeAnalysis.vwap_distance_pct)}</strong>
+                </button>
+              {:else if activeTimeframeConfig.subdaily && !volumeSupported}
+                <div><span>VWAP / 量能</span><strong>不适用</strong></div>
+              {/if}
+              <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:fibonacci']} on:click={() => toggleOverlay('5m:fibonacci')}>
+                <span>Fib 波段 · 点击画线</span><strong>{timeframeAnalysis.active_fib_summary ?? '无显著波段'}</strong>
+              </button>
+              <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:ma']} on:click={() => toggleOverlay('5m:ma')}>
+                <span>EMA20 / EMA50 · 点击画线</span><strong>{displayPrice(timeframeAnalysis.ma_fast)} / {displayPrice(timeframeAnalysis.ma_slow)}</strong>
+              </button>
+              {#if volumeSupported}
+                <div><span>量能比</span><strong>{timeframeAnalysis.volume_ratio?.toFixed(2) ?? '--'}x</strong></div>
+              {/if}
+              <div>
+                <span>RSI14 / ATR</span>
+                <strong>{timeframeAnalysis.rsi14?.toFixed(1) ?? '--'}{timeframeAnalysis.atr_pct ? ` · ${timeframeAnalysis.atr_pct.toFixed(2)}%` : ''}</strong>
+              </div>
+              <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:range']} on:click={() => toggleOverlay('5m:range')}>
+                <span>关键高低点 · 点击画线</span>
+                <strong>{timeframeAnalysis.key_level_status ?? (timeframeAnalysis.breakout ? '突破' : timeframeAnalysis.breakdown ? '跌破' : '区间内')}</strong>
+              </button>
+            </div>
           {:else}
-            <div class="empty-state quant-empty">完整日线样本不足，量化面板暂不可用。</div>
+            <div class="empty-state pa-loading">
+              {activeTimeframeCandles.length ? '正在异步计算多周期 PA 结构…' : '等待当前周期 K 线数据…'}
+            </div>
           {/if}
-          <div class="quant-note-grid">
-            <div>
-              <h4>量化证据</h4>
-              <ul>{#each analysis.quant.evidence.slice(0, 5) as item}<li>{item}</li>{/each}</ul>
-            </div>
-            <div>
-              <h4>风险与限制</h4>
-              <ul class="risk">
-                {#each [...analysis.quant.risks, ...analysis.quant.limitations].slice(0, 6) as item}<li>{item}</li>{/each}
-              </ul>
-            </div>
-          </div>
-        {:else}
-          {#key `monthly-${analysis.symbol}`}
-            <CandleChart
-              candles={analysis.monthly_candles}
-              height={400}
-              intraday={false}
-              overlays={monthlyChartOverlays.lines}
-              markers={monthlyChartOverlays.markers}
-              showVolume={volumeSupported}
-              priceDigits={priceDigits}
-              symbol={analysis.symbol}
-              viewScaleKey={`${analysis.symbol}-monthly-panel`}
-              colorScheme={candleColorScheme}
-              rightOverlayMode={rightOverlayMode === 'orderbook' ? 'off' : rightOverlayMode}
-              showCvd={showCvd}
-            />
-          {/key}
-        {/if}
-      </div>
-
-      <aside class="panel quant-side-panel">
-        {#if longTermChartView === 'daily'}
-          <div class="panel-header compact">
-            <h3>因子与事件</h3>
-            <span class="confidence">截至 {formatDateNumber(analysis.quant.as_of)}</span>
-          </div>
-          <div class="quant-score-box">
-            <div class="quant-score-columns">
-              <div>
-                <span>趋势方向分</span>
-                <strong class={scoreClass(analysis.quant.direction_score)}>{analysis.quant.direction_score.toFixed(1)}</strong>
-              </div>
-              <div>
-                <span>质量 / 机会分</span>
-                <strong class={scoreClass(analysis.quant.composite_score)}>{analysis.quant.composite_score.toFixed(1)}</strong>
-              </div>
-            </div>
-            <em>置信度 {analysis.quant.confidence} · 有效因子 {analysis.quant.valid_factor_count}/{analysis.quant.factors.length}</em>
-          </div>
-          <div class="metric-grid single quant-meta">
-            <div><span>完整日线</span><strong>{analysis.quant.completed_bars} 根</strong></div>
-            <div><span>市场状态</span><strong>{analysis.quant.regime}</strong></div>
-          </div>
-          <div class="overlay-control-row daily-overlay-controls">
-            <span>点击画线</span>
-            <button type="button" class:active={overlayToggles['d:ma']} on:click={() => toggleOverlay('d:ma')}>MA20/60</button>
-            <button type="button" class:active={overlayToggles['d:bollinger']} on:click={() => toggleOverlay('d:bollinger')}>布林</button>
-            <button type="button" class:active={overlayToggles['d:donchian']} on:click={() => toggleOverlay('d:donchian')}>Donchian</button>
-          </div>
           <div class="overlay-control-row">
-            <span>自动标记</span>
-            <button type="button" class:active={overlayToggles['d:triangle']} on:click={() => toggleOverlay('d:triangle')}>三角</button>
-            <button type="button" class:active={overlayToggles['d:channel']} on:click={() => toggleOverlay('d:channel')}>通道</button>
-            <button type="button" class:active={overlayToggles['d:fibonacci']} on:click={() => toggleOverlay('d:fibonacci')}>斐波那契</button>
-            <button type="button" class:active={overlayToggles['d:pa']} on:click={() => toggleOverlay('d:pa')}>PA标注</button>
-            <button
-              type="button"
-              class:active={rightOverlayMode === 'volume-profile'}
-              title="可见区间分价成交量分布与 POC"
-              on:click={() => selectRightOverlayMode(rightOverlayMode === 'volume-profile' ? 'off' : 'volume-profile')}
-            >
-              筹码VP
-            </button>
-            <button
-              type="button"
-              class:active={showCvd}
-              title="在成交量区叠加累计量价净差 CVD 曲线"
-              on:click={toggleShowCvd}
-            >
-              CVD
-            </button>
-            <PriceActionHelp />
-          </div>
-
-          <h4>最新完整日事件</h4>
-          <div class="event-chips">
-            {#if analysis.quant.events.length === 0}
-              <span class="event-chip neutral">无新增事件</span>
-            {/if}
-            {#each analysis.quant.events as event}
-              <span class="event-chip {directionClass(event.direction)}" title={event.description}>
-                {event.label} · {event.strength.toFixed(0)}
-              </span>
-            {/each}
-          </div>
-
-          <h4>因子贡献</h4>
-          <div class="factor-table">
-            <div class="factor-row factor-head">
-              <span>因子</span><span>数值</span><span>标准化/评分</span><span>贡献</span>
-            </div>
-            {#each sortedQuantFactors(analysis) as factor}
-              <div class="factor-row">
-                <span class="factor-name">{factor.label}</span>
-                <span>{formatFactorValue(factor.value, factor.unit)}</span>
-                <span>{factor.z_score === null ? '--' : factor.z_score.toFixed(2)}</span>
-                <strong class={directionClass(factor.direction)}>{factor.impact >= 0 ? '+' : ''}{factor.impact.toFixed(1)}</strong>
-                <em>{factor.interpretation}</em>
-              </div>
-            {/each}
-          </div>
-        {:else}
-          <div class="panel-header compact">
-            <h3>月线涨跌分析</h3>
-            <span class="confidence">置信度 {analysis.monthly.confidence}</span>
-          </div>
-          <div class="metric-grid">
-            <div><span>样本</span><strong>{analysis.monthly.bars} 月</strong></div>
-            <div><span>涨 / 跌</span><strong>{analysis.monthly.up_months} / {analysis.monthly.down_months}</strong></div>
-            <div><span>累计涨跌</span><strong class={signedClass(analysis.monthly.total_return_pct)}>{formatPercent(analysis.monthly.total_return_pct)}</strong></div>
-            <div><span>月均涨跌</span><strong class={signedClass(analysis.monthly.avg_monthly_return_pct)}>{formatPercent(analysis.monthly.avg_monthly_return_pct)}</strong></div>
-            <div><span>最大回撤</span><strong class="negative">{formatPercent(analysis.monthly.max_drawdown_pct)}</strong></div>
-            <div><span>区间位置</span><strong>{formatPercent(analysis.monthly.position_in_range_pct, 0)}</strong></div>
-            <button type="button" class="metric-card clickable" class:active={overlayToggles['m:ma']} on:click={() => toggleOverlay('m:ma')}>
-              <span>MA3 / MA6 · 点击画线</span><strong>{displayPrice(analysis.monthly.ma3)} / {displayPrice(analysis.monthly.ma6)}</strong>
-            </button>
-            <button type="button" class="metric-card clickable" class:active={overlayToggles['m:support']} on:click={() => toggleOverlay('m:support')}>
-              <span>支撑 / 压力 · 点击画线</span><strong>{displayPrice(analysis.monthly.support)} / {displayPrice(analysis.monthly.resistance)}</strong>
-            </button>
-          </div>
-          <div class="overlay-control-row">
-            <span>自动标记</span>
-            <button type="button" class:active={overlayToggles['m:triangle']} on:click={() => toggleOverlay('m:triangle')}>三角</button>
-            <button type="button" class:active={overlayToggles['m:channel']} on:click={() => toggleOverlay('m:channel')}>通道</button>
-            <button type="button" class:active={overlayToggles['m:fibonacci']} on:click={() => toggleOverlay('m:fibonacci')}>斐波那契</button>
-            <button type="button" class:active={overlayToggles['m:pa']} on:click={() => toggleOverlay('m:pa')}>PA标注</button>
-            <button
-              type="button"
-              class:active={rightOverlayMode === 'volume-profile'}
-              title="可见区间分价成交量分布与 POC"
-              on:click={() => selectRightOverlayMode(rightOverlayMode === 'volume-profile' ? 'off' : 'volume-profile')}
-            >
-              筹码VP
-            </button>
-            <button
-              type="button"
-              class:active={showCvd}
-              title="在成交量区叠加累计量价净差 CVD 曲线"
-              on:click={toggleShowCvd}
-            >
-              CVD
-            </button>
-            <PriceActionHelp />
-          </div>
-          <h4>证据</h4>
-          <ul>{#each analysis.monthly.evidence as item}<li>{item}</li>{/each}</ul>
-          {#if analysis.monthly.risks.length}
-            <h4>风险</h4>
-            <ul class="risk">{#each analysis.monthly.risks as item}<li>{item}</li>{/each}</ul>
-          {/if}
-        {/if}
-      </aside>
-
-    </section>
-
-    <section class="quant-strategy-section">
-      <div class="quant-strategies">
-        {#each analysis.quant.strategies as strategy}
-          <article class="panel strategy-card">
-            <div class="strategy-head">
-              <div>
-                <h4>{strategy.label}</h4>
-                <p>{strategy.summary}</p>
-              </div>
-              <strong class="strategy-state {directionClass(strategy.direction)}">{strategy.state}</strong>
-            </div>
-            <div class="strategy-meta">
-              <span>{directionText(strategy.direction)}</span>
-              <span>强度 {strategy.strength.toFixed(0)}</span>
-              <span>{strategy.backtest ? '含简化回测' : '未回测'}</span>
-            </div>
-            <ul>
-              {#each strategy.evidence.slice(0, 3) as item}<li>{item}</li>{/each}
-            </ul>
-            {#if strategy.backtest}
-              <div class="backtest-grid">
-                <div><span>策略收益</span><strong class={signedClass(strategy.backtest.total_return_pct)}>{formatPercent(strategy.backtest.total_return_pct)}</strong></div>
-                <div><span>买入持有</span><strong class={signedClass(strategy.backtest.buy_hold_return_pct)}>{formatPercent(strategy.backtest.buy_hold_return_pct)}</strong></div>
-                <div><span>交易 / 胜率</span><strong>{strategy.backtest.trades} / {formatPercent(strategy.backtest.win_rate_pct, 1)}</strong></div>
-                <div><span>最大回撤</span><strong class="negative">{formatPercent(strategy.backtest.max_drawdown_pct)}</strong></div>
-                <div><span>持仓占比</span><strong>{formatPercent(strategy.backtest.exposure_pct, 0)}</strong></div>
-                <div><span>盈亏比</span><strong>{strategy.backtest.profit_factor?.toFixed(2) ?? '--'}</strong></div>
-              </div>
-              <details class="backtest-assumptions">
-                <summary>回测假设</summary>
-                {#each strategy.backtest.assumptions as item}<p>{item}</p>{/each}
-              </details>
-            {/if}
-            {#if strategy.risks.length}
-              <div class="strategy-risk">{strategy.risks[0]}</div>
-            {/if}
-          </article>
-        {/each}
-      </div>
-    </section>
-
-    <section class="capital-grid" class:single-column={!capitalSupported}>
-      {#if capitalSupported}
-      <div class="panel capital-panel">
-        <div class="panel-header">
-          <div>
-            <div class="eyebrow">Capital Flow</div>
-            <h3>买卖资金来源代理分析</h3>
-          </div>
-          <div class="pill {scoreClass(analysis.capital.score)}">{analysis.capital.state} · {analysis.capital.score}</div>
-        </div>
-        <div class="capital-metrics">
-          <div><span>总净流入</span><strong class={signedClass(analysis.capital.latest_total_net_inflow)}>{formatAmount(analysis.capital.latest_total_net_inflow)}</strong></div>
-          <div><span>主力净流入</span><strong class={signedClass(analysis.capital.latest_main_net_inflow)}>{formatAmount(analysis.capital.latest_main_net_inflow)}</strong></div>
-          <div><span>超大单</span><strong class={signedClass(analysis.capital.super_large_net_inflow)}>{formatAmount(analysis.capital.super_large_net_inflow)}</strong></div>
-          <div><span>大单</span><strong class={signedClass(analysis.capital.large_net_inflow)}>{formatAmount(analysis.capital.large_net_inflow)}</strong></div>
-          <div><span>中单</span><strong class={signedClass(analysis.capital.medium_net_inflow)}>{formatAmount(analysis.capital.medium_net_inflow)}</strong></div>
-          <div><span>小单</span><strong class={signedClass(analysis.capital.small_net_inflow)}>{formatAmount(analysis.capital.small_net_inflow)}</strong></div>
-          <div><span>15m 主力变化</span><strong class={signedClass(analysis.capital.main_net_change_15m)}>{formatAmount(analysis.capital.main_net_change_15m)}</strong></div>
-          <div><span>主动买入占比</span><strong>{formatPercent(analysis.capital.active_buy_ratio, 1)}</strong></div>
-        </div>
-        <div class="flow-bars">
-          <div class="flow-row"><span>主动买</span><div class="bar"><i class="buy" style={`width:${barWidth(analysis.capital.active_buy_amount, analysis.capital.active_sell_amount, true)}%`}></i></div><strong>{formatAmount(analysis.capital.active_buy_amount)}</strong></div>
-          <div class="flow-row"><span>主动卖</span><div class="bar"><i class="sell" style={`width:${barWidth(analysis.capital.active_buy_amount, analysis.capital.active_sell_amount, false)}%`}></i></div><strong>{formatAmount(analysis.capital.active_sell_amount)}</strong></div>
-        </div>
-        <h4>资金证据</h4>
-        <ul>{#each analysis.capital.evidence as item}<li>{item}</li>{/each}</ul>
-        {#if analysis.capital.risks.length}
-          <h4>资金风险 / 接口提示</h4>
-          <ul class="risk">{#each analysis.capital.risks as item}<li>{item}</li>{/each}</ul>
-        {/if}
-        {#if analysis.capital.errors.length}
-          <details class="errors"><summary>接口错误详情</summary>{#each analysis.capital.errors as item}<p>{item}</p>{/each}</details>
-        {/if}
-      </div>
-      {/if}
-
-      <div class="panel realtime-panel">
-        <div class="panel-header compact">
-          <h3>实时订单流</h3>
-          <span class:online={realtimeRunning} class="realtime-dot">{realtimeRunning ? '运行中' : '未运行'}</span>
-        </div>
-        {#if liveOrderflow}
-          <div class="live-price">{displayPrice(liveOrderflow.last_price)}</div>
-          <div class="metric-grid single">
-            <div><span>Tick 数</span><strong>{liveOrderflow.tick_count}</strong></div>
-            <div><span>主动买占比</span><strong>{formatPercent(liveOrderflow.active_buy_ratio, 1)}</strong></div>
-            <div><span>主动买额</span><strong class="positive">{formatAmount(liveOrderflow.buy_amount)}</strong></div>
-            <div><span>主动卖额</span><strong class="negative">{formatAmount(liveOrderflow.sell_amount)}</strong></div>
-            <div><span>净主动额</span><strong class={signedClass(liveOrderflow.net_amount)}>{formatAmount(liveOrderflow.net_amount)}</strong></div>
-            <div><span>更新时间</span><strong>{formatTime(liveOrderflow.updated_at)}</strong></div>
-          </div>
-        {:else if capitalSupported}
-          <div class="empty-state">启动实时后，这里显示 WebSocket 逐笔主动买卖统计。</div>
-        {:else}
-          <div class="empty-state">外汇 / 贵金属无逐笔成交与资金流权限；实时 K 线事件仍显示在下方日志。</div>
-        {/if}
-        <h4>连接日志</h4>
-        <div class="event-log">
-          {#if events.length === 0}
-            <div class="subdued">暂无实时事件</div>
-          {/if}
-          {#each events as event}
-            <div class="event-row">
-              <span>{formatTime(event.received_at)}</span>
-              <strong>{event.kind}</strong>
-              <em>{event.message}</em>
-            </div>
-          {/each}
-        </div>
-      </div>
-    </section>
-  {:else if !loading}
-    <section class="welcome panel">
-      <h2>从 588170 或 XAUUSD 开始验证</h2>
-      <p>先授权富途账号，输入 A 股 / ETF 代码或 XAUUSD 等外汇贵金属代码，然后点击“加载并分析”。如果暂时没有 Token，也可以点击“演示数据”查看界面布局。</p>
-    </section>
-  {/if}
-
-  <section class="panel sector-flow-panel">
-    <div class="panel-header">
-      <div>
-        <div class="eyebrow">A-share Sector Flow</div>
-        <h3>板块资金流向</h3>
-        <div class="subdued">最近业务日开盘至接口更新时的累计资金净额</div>
-      </div>
-      <div class="sector-header-actions">
-        <div class="segmented">
-          <button type="button" class:active={sectorDimension === 'industry'} on:click={() => switchSectorDimension('industry')}>行业</button>
-          <button type="button" class:active={sectorDimension === 'concept'} on:click={() => switchSectorDimension('concept')}>概念</button>
-        </div>
-        <button type="button" disabled={sectorLoading} on:click={() => { void loadSectorFlows(true); void loadSectorFlowSeriesData(); }}>
-          {sectorLoading ? '刷新中…' : '刷新'}
-        </button>
-      </div>
-    </div>
-
-    <div class="sector-toolbar">
-      <input bind:value={sectorSearch} placeholder="搜索板块 / 代码 / 领涨股" spellcheck="false" />
-      <div class="sector-toolbar-side">
-        <button type="button" class="sort-toggle" on:click={() => (sectorSortAscending = !sectorSortAscending)}>
-          净额 {sectorSortAscending ? '↑' : '↓'}
-        </button>
-        <span class="subdued">{sectorData ? `${visibleSectors.length}/${sectorData.count} 个板块` : '等待数据'}</span>
-      </div>
-    </div>
-
-    {#if sectorError}
-      <div class="message error sector-message">{sectorError}</div>
-    {/if}
-
-    {#if sectorData}
-      <div class="sector-summary">
-        <div><span>净流入 / 净流出</span><strong><span class="positive">{sectorPositiveCount}</span> / <span class="negative">{sectorNegativeCount}</span></strong></div>
-        <div><span>榜单净额合计</span><strong class={signedClass(sectorNetTotal)}>{formatAmount(sectorNetTotal)}</strong></div>
-        <div><span>最强板块</span><strong>{strongestSector ? `${strongestSector.name} ${formatAmount(strongestSector.net_inflow)}` : '--'}</strong></div>
-        <div><span>最弱板块</span><strong>{weakestSector ? `${weakestSector.name} ${formatAmount(weakestSector.net_inflow)}` : '--'}</strong></div>
-        <div><span>抓取时间</span><strong>{formatTime(sectorData.generated_at)}</strong></div>
-      </div>
-
-      <div id="sector-series" class="sector-series-block">
-        <div class="sector-series-head">
-          <div>
-            <h4>全板块分钟净额走势</h4>
-            <span>开盘后每 1 分钟采样；右端标注净流入 / 净流出前三，极端值按对数压缩</span>
-          </div>
-          {#if sectorSeries}<em>{formatTime(sectorSeries.last_time_ms)} 更新</em>{/if}
-        </div>
-        {#if sectorSeries}
-          <SectorFlowLines data={sectorSeries} />
-          <div class="sector-notes series-notes">
-            {#each sectorSeries.notes as note}<p>{note}</p>{/each}
-          </div>
-        {:else if sectorSeriesError}
-          <div class="empty-state sector-empty">{sectorSeriesError}</div>
-        {:else}
-          <div class="empty-state sector-empty">正在读取板块分钟资金序列…</div>
-        {/if}
-      </div>
-
-      <div class="sector-layout">
-        <div class="sector-table-wrap">
-          <div class="sector-row sector-head">
-            <span>板块</span>
-            <span>均涨跌幅</span>
-            <span>资金净额</span>
-            <span>净占比</span>
-            <span>领涨股</span>
-          </div>
-          <div class="sector-table">
-            {#if visibleSectors.length === 0}
-              <div class="empty-state sector-empty">没有匹配的板块</div>
-            {/if}
-            {#each visibleSectors as item (item.code)}
+            <span>结构源</span>
+            {#each paAnchorOptions as option}
               <button
                 type="button"
-                class="sector-row sector-select-row"
-                class:selected={item.code === selectedSectorCode}
-                on:click={() => void selectSector(item.code)}
+                class:active={paAnchorMode === option.value}
+                title={option.hint}
+                on:click={() => setPaAnchorMode(option.value)}
               >
-                <span class="sector-name"><strong>{item.name}</strong><em>{item.code}</em></span>
-                <span class={signedClass(item.avg_change_pct)}>{formatPercent(item.avg_change_pct)}</span>
-                <strong class={signedClass(item.net_inflow)}>{formatAmount(item.net_inflow)}</strong>
-                <span class={signedClass(item.net_inflow_ratio_pct)}>{formatPercent(item.net_inflow_ratio_pct, 1)}</span>
-                <span class="sector-leader">
-                  {#if item.leader_name}
-                    {item.leader_name}<em class={signedClass(item.leader_change_pct)}>{formatPercent(item.leader_change_pct, 1)}</em>
-                  {:else}
-                    --
-                  {/if}
-                </span>
+                {option.label}
               </button>
             {/each}
           </div>
-        </div>
-
-        <aside class="sector-detail">
-          <div class="sector-detail-head">
-            <div>
-              <div class="eyebrow">Selected Sector</div>
-              <h3>{selectedSector?.name ?? '未选择板块'}</h3>
-              <div class="subdued">{selectedSector?.code ?? selectedSectorCode}</div>
+          <div class="overlay-control-row">
+            <span>自动标记</span>
+            <button type="button" class:active={overlayToggles['5m:triangle']} on:click={() => toggleOverlay('5m:triangle')}>三角</button>
+            <button type="button" class:active={overlayToggles['5m:channel']} on:click={() => toggleOverlay('5m:channel')}>通道</button>
+            <button type="button" class:active={overlayToggles['5m:fibonacci']} on:click={() => toggleOverlay('5m:fibonacci')}>斐波那契</button>
+            <button type="button" class:active={overlayToggles['5m:pa']} on:click={() => toggleOverlay('5m:pa')}>PA标注</button>
+            <button type="button" class:active={overlayToggles['5m:compact-labels']} on:click={() => toggleOverlay('5m:compact-labels')} title="保留关键标记，隐藏重复或低优先级文字">简洁</button>
+            <PriceActionHelp />
+          </div>
+          <div class="overlay-control-row">
+            <span>参考线</span>
+            <button type="button" class:active={overlayToggles['5m:session-open']} on:click={() => toggleOverlay('5m:session-open')}>开盘价</button>
+            <button type="button" class:active={overlayToggles['5m:prev-close']} on:click={() => toggleOverlay('5m:prev-close')}>昨收价</button>
+          </div>
+          <div class="overlay-control-row">
+            <span>筹码/量流</span>
+            {#each RIGHT_OVERLAY_OPTIONS as option (option.id)}
+              <button
+                type="button"
+                class:active={rightOverlayMode === option.id}
+                title={option.desc}
+                on:click={() => selectRightOverlayMode(option.id)}
+              >
+                {option.name}
+              </button>
+            {/each}
+            <button
+              type="button"
+              class:active={showCvd}
+              title="在成交量区叠加累计量价净差 CVD 曲线"
+              on:click={toggleShowCvd}
+            >
+              CVD
+            </button>
+          </div>
+          <div class="subdued overlay-pending" class:overlay-pending-hidden={!timeframeOverlayPending}>PA 标注异步计算中，切换周期不会阻塞界面。</div>
+        </aside>
+      </div>
+    {:else if activeTab === 'long-term'}
+      <div class="longterm-tab-pane tab-pane">
+        <section class="quant-grid">
+          <div class="panel quant-chart-panel">
+            <div class="panel-header compact-header">
+              <div class="panel-title-inline">
+                <h3>{longTermChartView === 'daily' ? '日线技术 / 量化分析' : '月线历史 K 线'}</h3>
+                <span class="subdued">Long-term Structure</span>
+              </div>
+              <div class="longterm-view-tools">
+                <div class="longterm-view-switch" role="tablist" aria-label="中长线图表周期">
+                  <button type="button" class:active={longTermChartView === 'daily'} on:click={() => setLongTermChartView('daily')}>日线</button>
+                  <button type="button" class:active={longTermChartView === 'monthly'} on:click={() => setLongTermChartView('monthly')}>月线</button>
+                </div>
+                {#if longTermChartView === 'daily'}
+                  <div class="pill {scoreClass(analysis.quant.direction_score)}">
+                    {analysis.quant.regime} · 方向 {analysis.quant.direction_score}
+                  </div>
+                {:else}
+                  <div class="pill {scoreClass(analysis.monthly.score)}">{analysis.monthly.trend} · {analysis.monthly.score}</div>
+                {/if}
+              </div>
             </div>
-            {#if selectedSector}
-              <strong class={signedClass(selectedSector.net_inflow)}>{formatAmount(selectedSector.net_inflow)}</strong>
+            {#if longTermChartView === 'daily'}
+              {#if analysis.quant.available && completedDailyCandles(analysis).length}
+                {#key `daily-${analysis.symbol}`}
+                  <CandleChart
+                    candles={completedDailyCandles(analysis)}
+                    height={220}
+                    fillHeight={true}
+                    intraday={false}
+                    overlays={dailyChartOverlays.lines}
+                    markers={dailyChartOverlays.markers}
+                    showVolume={volumeSupported}
+                    priceDigits={priceDigits}
+                    symbol={analysis.symbol}
+                    viewScaleKey={`${analysis.symbol}-quant-daily`}
+                    colorScheme={candleColorScheme}
+                    rightOverlayMode={rightOverlayMode === 'orderbook' ? 'off' : rightOverlayMode}
+                    showCvd={showCvd}
+                  />
+                {/key}
+              {:else}
+                <div class="empty-state quant-empty">完整日线样本不足，量化面板暂不可用。</div>
+              {/if}
+              <div class="pa-dynamic-zone compact-notes">
+                <div class="pa-dynamic-col">
+                  <h4>量化证据</h4>
+                  <ul>{#each analysis.quant.evidence.slice(0, 5) as item}<li>{item}</li>{/each}</ul>
+                </div>
+                <div class="pa-dynamic-col">
+                  <h4>风险与限制</h4>
+                  <ul class="risk">
+                    {#each [...analysis.quant.risks, ...analysis.quant.limitations].slice(0, 6) as item}<li>{item}</li>{/each}
+                  </ul>
+                </div>
+              </div>
+            {:else}
+              {#key `monthly-${analysis.symbol}`}
+                <CandleChart
+                  candles={analysis.monthly_candles}
+                  height={220}
+                  fillHeight={true}
+                  intraday={false}
+                  overlays={monthlyChartOverlays.lines}
+                  markers={monthlyChartOverlays.markers}
+                  showVolume={volumeSupported}
+                  priceDigits={priceDigits}
+                  symbol={analysis.symbol}
+                  viewScaleKey={`${analysis.symbol}-monthly-panel`}
+                  colorScheme={candleColorScheme}
+                  rightOverlayMode={rightOverlayMode === 'orderbook' ? 'off' : rightOverlayMode}
+                  showCvd={showCvd}
+                />
+              {/key}
+              <div class="pa-dynamic-zone compact-notes">
+                <div class="pa-dynamic-col">
+                  <h4>月线证据</h4>
+                  <ul>{#each analysis.monthly.evidence as item}<li>{item}</li>{/each}</ul>
+                </div>
+                {#if analysis.monthly.risks.length}
+                  <div class="pa-dynamic-col">
+                    <h4>月线风险</h4>
+                    <ul class="risk">{#each analysis.monthly.risks as item}<li>{item}</li>{/each}</ul>
+                  </div>
+                {/if}
+              </div>
             {/if}
           </div>
 
-          {#if sectorDetailLoading}
-            <div class="empty-state sector-detail-empty">正在加载成分股 Top5…</div>
-          {:else if sectorDetail}
-            <div class="top-flow-grid">
-              <div class="top-flow-group">
-                <h4>买方净流入 Top5</h4>
-                {#if sectorDetail.top_inflow.length === 0}
-                  <div class="subdued">暂无数据</div>
-                {/if}
-                {#each sectorDetail.top_inflow as stock (stock.symbol)}
-                  <div class="stock-flow-row">
-                    <div class="stock-flow-title"><strong>{stock.name}</strong><span>{stock.symbol}</span></div>
-                    <div class="stock-flow-main">
-                      <strong class={signedClass(stock.net_inflow)}>{formatAmount(stock.net_inflow)}</strong>
-                      <span>{stock.price?.toFixed(2) ?? '--'} · <em class={signedClass(stock.change_pct)}>{formatPercent(stock.change_pct, 1)}</em></span>
-                    </div>
-                    <div class="stock-flow-meta">
-                      <span>净占比 {formatPercent(stock.net_inflow_ratio_pct, 1)}</span>
-                      <span>特大 {formatAmount(stock.extra_large_net_inflow)}</span>
-                    </div>
-                    <div class="stock-flow-meta">
-                      <span>入 {formatAmount(stock.inflow_amount)}</span>
-                      <span>出 {formatAmount(stock.outflow_amount)}</span>
-                    </div>
+          <aside class="panel quant-side-panel">
+            {#if longTermChartView === 'daily'}
+              <div class="panel-header compact">
+                <h3>因子与事件</h3>
+                <span class="confidence">截至 {formatDateNumber(analysis.quant.as_of)}</span>
+              </div>
+              <div class="quant-score-box">
+                <div class="quant-score-columns">
+                  <div>
+                    <span>趋势方向分</span>
+                    <strong class={scoreClass(analysis.quant.direction_score)}>{analysis.quant.direction_score.toFixed(1)}</strong>
                   </div>
+                  <div>
+                    <span>质量 / 机会分</span>
+                    <strong class={scoreClass(analysis.quant.composite_score)}>{analysis.quant.composite_score.toFixed(1)}</strong>
+                  </div>
+                </div>
+                <em>置信度 {analysis.quant.confidence} · 有效因子 {analysis.quant.valid_factor_count}/{analysis.quant.factors.length} · 完整日线 {analysis.quant.completed_bars} 根</em>
+              </div>
+              <div class="overlay-control-row">
+                <span>画线</span>
+                <button type="button" class:active={overlayToggles['d:ma']} on:click={() => toggleOverlay('d:ma')}>MA20/60</button>
+                <button type="button" class:active={overlayToggles['d:bollinger']} on:click={() => toggleOverlay('d:bollinger')}>布林</button>
+                <button type="button" class:active={overlayToggles['d:donchian']} on:click={() => toggleOverlay('d:donchian')}>Donchian</button>
+              </div>
+              <div class="overlay-control-row">
+                <span>标注</span>
+                <button type="button" class:active={overlayToggles['d:triangle']} on:click={() => toggleOverlay('d:triangle')}>三角</button>
+                <button type="button" class:active={overlayToggles['d:channel']} on:click={() => toggleOverlay('d:channel')}>通道</button>
+                <button type="button" class:active={overlayToggles['d:fibonacci']} on:click={() => toggleOverlay('d:fibonacci')}>斐波那契</button>
+                <button type="button" class:active={overlayToggles['d:pa']} on:click={() => toggleOverlay('d:pa')}>PA</button>
+                <button
+                  type="button"
+                  class:active={rightOverlayMode === 'volume-profile'}
+                  title="可见区间分价成交量分布与 POC"
+                  on:click={() => selectRightOverlayMode(rightOverlayMode === 'volume-profile' ? 'off' : 'volume-profile')}
+                >
+                  VP
+                </button>
+                <button
+                  type="button"
+                  class:active={showCvd}
+                  title="在成交量区叠加累计量价净差 CVD 曲线"
+                  on:click={toggleShowCvd}
+                >
+                  CVD
+                </button>
+                <PriceActionHelp />
+              </div>
+
+              <div class="event-chips compact-chips">
+                {#if analysis.quant.events.length === 0}
+                  <span class="event-chip neutral">无新增事件</span>
+                {/if}
+                {#each analysis.quant.events as event}
+                  <span class="event-chip {directionClass(event.direction)}" title={event.description}>
+                    {event.label} · {event.strength.toFixed(0)}
+                  </span>
                 {/each}
               </div>
 
-              <div class="top-flow-group">
-                <h4>卖方净流出 Top5</h4>
-                {#if sectorDetail.top_outflow.length === 0}
-                  <div class="subdued">暂无数据</div>
-                {/if}
-                {#each sectorDetail.top_outflow as stock (stock.symbol)}
-                  <div class="stock-flow-row">
-                    <div class="stock-flow-title"><strong>{stock.name}</strong><span>{stock.symbol}</span></div>
-                    <div class="stock-flow-main">
-                      <strong class={signedClass(stock.net_inflow)}>{formatAmount(stock.net_inflow)}</strong>
-                      <span>{stock.price?.toFixed(2) ?? '--'} · <em class={signedClass(stock.change_pct)}>{formatPercent(stock.change_pct, 1)}</em></span>
-                    </div>
-                    <div class="stock-flow-meta">
-                      <span>净占比 {formatPercent(stock.net_inflow_ratio_pct, 1)}</span>
-                      <span>特大 {formatAmount(stock.extra_large_net_inflow)}</span>
-                    </div>
-                    <div class="stock-flow-meta">
-                      <span>入 {formatAmount(stock.inflow_amount)}</span>
-                      <span>出 {formatAmount(stock.outflow_amount)}</span>
-                    </div>
+              <div class="factor-table">
+                <div class="factor-row factor-head">
+                  <span>因子</span><span>数值</span><span>评分</span><span>贡献</span>
+                </div>
+                {#each sortedQuantFactors(analysis) as factor}
+                  <div class="factor-row">
+                    <span class="factor-name">{factor.label}</span>
+                    <span>{formatFactorValue(factor.value, factor.unit)}</span>
+                    <span>{factor.z_score === null ? '--' : factor.z_score.toFixed(2)}</span>
+                    <strong class={directionClass(factor.direction)}>{factor.impact >= 0 ? '+' : ''}{factor.impact.toFixed(1)}</strong>
+                    <em>{factor.interpretation}</em>
                   </div>
                 {/each}
               </div>
+            {:else}
+              <div class="panel-header compact">
+                <h3>月线涨跌分析</h3>
+                <span class="confidence">置信度 {analysis.monthly.confidence}</span>
+              </div>
+              <div class="metric-grid">
+                <div><span>样本</span><strong>{analysis.monthly.bars} 月</strong></div>
+                <div><span>涨 / 跌</span><strong>{analysis.monthly.up_months} / {analysis.monthly.down_months}</strong></div>
+                <div><span>累计涨跌</span><strong class={signedClass(analysis.monthly.total_return_pct)}>{formatPercent(analysis.monthly.total_return_pct)}</strong></div>
+                <div><span>月均涨跌</span><strong class={signedClass(analysis.monthly.avg_monthly_return_pct)}>{formatPercent(analysis.monthly.avg_monthly_return_pct)}</strong></div>
+                <div><span>最大回撤</span><strong class="negative">{formatPercent(analysis.monthly.max_drawdown_pct)}</strong></div>
+                <div><span>区间位置</span><strong>{formatPercent(analysis.monthly.position_in_range_pct, 0)}</strong></div>
+                <button type="button" class="metric-card clickable" class:active={overlayToggles['m:ma']} on:click={() => toggleOverlay('m:ma')}>
+                  <span>MA3 / MA6 · 点击画线</span><strong>{displayPrice(analysis.monthly.ma3)} / {displayPrice(analysis.monthly.ma6)}</strong>
+                </button>
+                <button type="button" class="metric-card clickable" class:active={overlayToggles['m:support']} on:click={() => toggleOverlay('m:support')}>
+                  <span>支撑 / 压力 · 点击画线</span><strong>{displayPrice(analysis.monthly.support)} / {displayPrice(analysis.monthly.resistance)}</strong>
+                </button>
+              </div>
+              <div class="overlay-control-row">
+                <span>自动标记</span>
+                <button type="button" class:active={overlayToggles['m:triangle']} on:click={() => toggleOverlay('m:triangle')}>三角</button>
+                <button type="button" class:active={overlayToggles['m:channel']} on:click={() => toggleOverlay('m:channel')}>通道</button>
+                <button type="button" class:active={overlayToggles['m:fibonacci']} on:click={() => toggleOverlay('m:fibonacci')}>斐波那契</button>
+                <button type="button" class:active={overlayToggles['m:pa']} on:click={() => toggleOverlay('m:pa')}>PA</button>
+                <button
+                  type="button"
+                  class:active={rightOverlayMode === 'volume-profile'}
+                  title="可见区间分价成交量分布与 POC"
+                  on:click={() => selectRightOverlayMode(rightOverlayMode === 'volume-profile' ? 'off' : 'volume-profile')}
+                >
+                  VP
+                </button>
+                <button
+                  type="button"
+                  class:active={showCvd}
+                  title="在成交量区叠加累计量价净差 CVD 曲线"
+                  on:click={toggleShowCvd}
+                >
+                  CVD
+                </button>
+                <PriceActionHelp />
+              </div>
+            {/if}
+          </aside>
+        </section>
+
+        <section class="quant-strategy-section">
+          <div class="quant-strategies">
+            {#each analysis.quant.strategies as strategy}
+              <article class="panel strategy-card" title={[strategy.summary, ...strategy.evidence, ...strategy.risks].join('\n')}>
+                <div class="strategy-head">
+                  <h4>{strategy.label}</h4>
+                  <strong class="strategy-state {directionClass(strategy.direction)}">{strategy.state}</strong>
+                </div>
+                <div class="strategy-meta">
+                  <span>{directionText(strategy.direction)}</span>
+                  <span>强度 {strategy.strength.toFixed(0)}</span>
+                </div>
+                {#if strategy.backtest}
+                  <div class="backtest-grid">
+                    <div><span>策略收益</span><strong class={signedClass(strategy.backtest.total_return_pct)}>{formatPercent(strategy.backtest.total_return_pct)}</strong></div>
+                    <div><span>买入持有</span><strong class={signedClass(strategy.backtest.buy_hold_return_pct)}>{formatPercent(strategy.backtest.buy_hold_return_pct)}</strong></div>
+                    <div><span>交易/胜率</span><strong>{strategy.backtest.trades}/{formatPercent(strategy.backtest.win_rate_pct, 0)}</strong></div>
+                    <div><span>最大回撤</span><strong class="negative">{formatPercent(strategy.backtest.max_drawdown_pct)}</strong></div>
+                    <div><span>持仓占比</span><strong>{formatPercent(strategy.backtest.exposure_pct, 0)}</strong></div>
+                    <div><span>盈亏比</span><strong>{strategy.backtest.profit_factor?.toFixed(2) ?? '--'}</strong></div>
+                  </div>
+                {:else}
+                  <p class="strategy-summary-compact">{strategy.summary}</p>
+                {/if}
+              </article>
+            {/each}
+          </div>
+        </section>
+      </div>
+    {:else if activeTab === 'orderflow'}
+      <section class="capital-grid tab-pane" class:single-column={!capitalSupported}>
+        {#if capitalSupported}
+          <div class="panel capital-panel">
+            <div class="panel-header compact-header">
+              <div class="panel-title-inline">
+                <h3>买卖资金来源代理分析</h3>
+                <span class="subdued">Capital Flow</span>
+              </div>
+              <div class="pill {scoreClass(analysis.capital.score)}">{analysis.capital.state} · {analysis.capital.score}</div>
             </div>
-            <div class="sector-notes">
-              {#each sectorDetail.notes as note}<p>{note}</p>{/each}
+            <div class="capital-metrics">
+              <div><span>总净流入</span><strong class={signedClass(analysis.capital.latest_total_net_inflow)}>{formatAmount(analysis.capital.latest_total_net_inflow)}</strong></div>
+              <div><span>主力净流入</span><strong class={signedClass(analysis.capital.latest_main_net_inflow)}>{formatAmount(analysis.capital.latest_main_net_inflow)}</strong></div>
+              <div><span>超大单</span><strong class={signedClass(analysis.capital.super_large_net_inflow)}>{formatAmount(analysis.capital.super_large_net_inflow)}</strong></div>
+              <div><span>大单</span><strong class={signedClass(analysis.capital.large_net_inflow)}>{formatAmount(analysis.capital.large_net_inflow)}</strong></div>
+              <div><span>中单</span><strong class={signedClass(analysis.capital.medium_net_inflow)}>{formatAmount(analysis.capital.medium_net_inflow)}</strong></div>
+              <div><span>小单</span><strong class={signedClass(analysis.capital.small_net_inflow)}>{formatAmount(analysis.capital.small_net_inflow)}</strong></div>
+              <div><span>15m 主力变化</span><strong class={signedClass(analysis.capital.main_net_change_15m)}>{formatAmount(analysis.capital.main_net_change_15m)}</strong></div>
+              <div><span>主动买入占比</span><strong>{formatPercent(analysis.capital.active_buy_ratio, 1)}</strong></div>
             </div>
+            <div class="flow-bars">
+              <div class="flow-row"><span>主动买</span><div class="bar"><i class="buy" style={`width:${barWidth(analysis.capital.active_buy_amount, analysis.capital.active_sell_amount, true)}%`}></i></div><strong>{formatAmount(analysis.capital.active_buy_amount)}</strong></div>
+              <div class="flow-row"><span>主动卖</span><div class="bar"><i class="sell" style={`width:${barWidth(analysis.capital.active_buy_amount, analysis.capital.active_sell_amount, false)}%`}></i></div><strong>{formatAmount(analysis.capital.active_sell_amount)}</strong></div>
+            </div>
+            <div class="capital-notes-grid">
+              <div class="scroll-col">
+                <h4>资金证据</h4>
+                <ul>{#each analysis.capital.evidence as item}<li>{item}</li>{/each}</ul>
+              </div>
+              <div class="scroll-col">
+                {#if analysis.capital.risks.length}
+                  <h4>资金风险 / 接口提示</h4>
+                  <ul class="risk">{#each analysis.capital.risks as item}<li>{item}</li>{/each}</ul>
+                {/if}
+                {#if analysis.capital.errors.length}
+                  <details class="errors"><summary>接口错误详情</summary>{#each analysis.capital.errors as item}<p>{item}</p>{/each}</details>
+                {/if}
+              </div>
+            </div>
+          </div>
+        {/if}
+
+        <div class="panel realtime-panel">
+          <div class="panel-header compact">
+            <h3>实时订单流</h3>
+            <span class:online={realtimeRunning} class="realtime-dot">{realtimeRunning ? '运行中' : '未运行'}</span>
+          </div>
+          {#if liveOrderflow}
+            <div class="live-price">{displayPrice(liveOrderflow.last_price)}</div>
+            <div class="metric-grid single">
+              <div><span>Tick 数</span><strong>{liveOrderflow.tick_count}</strong></div>
+              <div><span>主动买占比</span><strong>{formatPercent(liveOrderflow.active_buy_ratio, 1)}</strong></div>
+              <div><span>主动买额</span><strong class="positive">{formatAmount(liveOrderflow.buy_amount)}</strong></div>
+              <div><span>主动卖额</span><strong class="negative">{formatAmount(liveOrderflow.sell_amount)}</strong></div>
+              <div><span>净主动额</span><strong class={signedClass(liveOrderflow.net_amount)}>{formatAmount(liveOrderflow.net_amount)}</strong></div>
+              <div><span>更新时间</span><strong>{formatTime(liveOrderflow.updated_at)}</strong></div>
+            </div>
+          {:else if capitalSupported}
+            <div class="empty-state compact-empty">启动实时后，这里显示 WebSocket 逐笔主动买卖统计。</div>
           {:else}
-            <div class="empty-state sector-detail-empty">选择一个板块后显示买卖两侧 Top5。</div>
+            <div class="empty-state compact-empty">外汇 / 贵金属无逐笔成交与资金流权限；实时 K 线事件仍显示在下方日志。</div>
           {/if}
-        </aside>
-      </div>
-
-      <div class="sector-notes panel-notes">
-        {#each sectorData.notes as note}<p>{note}</p>{/each}
-        <p>数据源：{sectorData.source}；面板约每 2 分钟自动刷新，也可手动强制刷新。新浪与富途的“主力”划分口径可能不同。</p>
-      </div>
-    {:else if sectorLoading}
-      <div class="empty-state sector-empty">正在加载板块资金流向…</div>
-    {:else}
-      <div class="empty-state sector-empty">板块资金流向暂不可用。</div>
+          <h4>连接日志</h4>
+          <div class="event-log">
+            {#if events.length === 0}
+              <div class="subdued">暂无实时事件</div>
+            {/if}
+            {#each events as event}
+              <div class="event-row">
+                <span>{formatTime(event.received_at)}</span>
+                <strong>{event.kind}</strong>
+                <em>{event.message}</em>
+              </div>
+            {/each}
+          </div>
+        </div>
+      </section>
     {/if}
-  </section>
+  </div>
 </main>

@@ -131,6 +131,30 @@ impl Store {
         Ok(candles)
     }
 
+    pub fn list_cached_symbols(&self) -> Result<Vec<(String, i32, i64, i64)>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite 锁已损坏"))?;
+        let mut stmt = conn.prepare(
+            "SELECT symbol, ktype, COUNT(*), MAX(time_key)
+             FROM candles
+             GROUP BY symbol, ktype
+             ORDER BY symbol ASC, ktype ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i32>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn load_candles_before(
         &self,
         symbol: &str,

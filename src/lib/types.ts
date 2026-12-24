@@ -248,6 +248,22 @@ export interface AnalysisPayload {
 
 export type SectorDimension = 'industry' | 'concept';
 
+export interface MarketIndexItem {
+  code: string;
+  name: string;
+  group: string;
+  price: number;
+  change: number;
+  change_pct: number;
+  updated_at_text: string | null;
+}
+
+export interface MarketIndicesResponse {
+  generated_at: number;
+  indices: MarketIndexItem[];
+  source: string;
+}
+
 export interface SectorFlowItem {
   code: string;
   name: string;

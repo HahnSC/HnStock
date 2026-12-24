@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import type { AnalysisPayload, AuthStatus, Candle, OrderBookSnapshot, RealtimeEvent, SectorDimension, SectorFlowDetail, SectorFlowResponse, SectorFlowSeriesResponse } from './types';
+import type { AnalysisPayload, AuthStatus, Candle, MarketIndicesResponse, OrderBookSnapshot, RealtimeEvent, SectorDimension, SectorFlowDetail, SectorFlowResponse, SectorFlowSeriesResponse } from './types';
 
 function inTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -83,6 +83,11 @@ export function fetchRtTicks(inputSymbol: string): Promise<import('./types').RtT
 export function loadSectorFlows(dimension: SectorDimension, force = false): Promise<SectorFlowResponse> {
   requireTauri();
   return invoke<SectorFlowResponse>('load_sector_flows', { dimension, force });
+}
+
+export function loadMarketIndices(force = false): Promise<MarketIndicesResponse> {
+  requireTauri();
+  return invoke<MarketIndicesResponse>('load_market_indices', { force });
 }
 
 export function loadSectorFlowDetail(code: string, force = false): Promise<SectorFlowDetail> {

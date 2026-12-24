@@ -1,6 +1,7 @@
 mod analysis;
 mod auth;
 mod futu;
+mod local_api;
 mod market;
 mod models;
 mod quant;
@@ -16,8 +17,8 @@ use auth::{now_ms, AuthManager};
 use futu::{normalize_symbol, parse_candles, FutuClient};
 use models::{json_f64, json_i64};
 use models::{
-    AnalysisPayload, AuthStatus, Candle, OrderBookLevel, OrderBookSnapshot, RtTick,
-    SectorFlowDetail, SectorFlowResponse, SectorFlowSeriesLine, SectorFlowSeriesPoint,
+    AnalysisPayload, AuthStatus, Candle, MarketIndicesResponse, OrderBookLevel, OrderBookSnapshot,
+    RtTick, SectorFlowDetail, SectorFlowResponse, SectorFlowSeriesLine, SectorFlowSeriesPoint,
     SectorFlowSeriesResponse,
 };
 use quant::analyze_quant_for_symbol;
@@ -75,6 +76,18 @@ async fn load_sector_flows(
     state
         .sectorflow
         .rankings(&dimension, force.unwrap_or(false))
+        .await
+        .map_err(error_string)
+}
+
+#[tauri::command]
+async fn load_market_indices(
+    force: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<MarketIndicesResponse, String> {
+    state
+        .sectorflow
+        .indices(force.unwrap_or(false))
         .await
         .map_err(error_string)
 }
@@ -690,6 +703,11 @@ fn main() {
             tauri::async_runtime::spawn(async move {
                 run_sector_flow_sampler(sampler_client, sampler_store).await;
             });
+            let api_store = Arc::clone(&store);
+            let api_sectorflow = sectorflow.clone();
+            tauri::async_runtime::spawn(async move {
+                local_api::run_local_api(api_store, api_sectorflow).await;
+            });
             let futu = FutuClient::new(http, Arc::clone(&auth));
             app.manage(AppState {
                 auth,
@@ -707,6 +725,7 @@ fn main() {
             clear_auth,
             normalize_security_symbol,
             load_sector_flows,
+            load_market_indices,
             load_sector_flow_detail,
             load_sector_flow_series,
             load_order_book,

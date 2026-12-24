@@ -339,6 +339,24 @@ pub struct SectorFlowSeriesResponse {
     pub notes: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct MarketIndexItem {
+    pub code: String,
+    pub name: String,
+    pub group: String,
+    pub price: f64,
+    pub change: f64,
+    pub change_pct: f64,
+    pub updated_at_text: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MarketIndicesResponse {
+    pub generated_at: i64,
+    pub indices: Vec<MarketIndexItem>,
+    pub source: String,
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct OrderflowSnapshot {
     pub buy_amount: f64,

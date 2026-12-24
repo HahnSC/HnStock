@@ -1,6 +1,7 @@
 use crate::auth::now_ms;
 use crate::models::{
-    json_f64, json_string, SectorFlowDetail, SectorFlowItem, SectorFlowResponse, SectorFlowStock,
+    json_f64, json_string, MarketIndexItem, MarketIndicesResponse, SectorFlowDetail,
+    SectorFlowItem, SectorFlowResponse, SectorFlowStock,
 };
 use crate::store::Store;
 use anyhow::{anyhow, Context, Result};
@@ -14,16 +15,30 @@ use tokio::time::{interval, Duration};
 
 const SINA_MONEYFLOW_BASE: &str =
     "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow";
+const SINA_HQ_BASE: &str = "https://hq.sinajs.cn/list=";
+const SINA_HQ_REFERER: &str = "https://finance.sina.com.cn/";
+const INDICES_TTL_MS: i64 = 15_000;
 const RANKING_TTL_MS: i64 = 20_000;
 const DETAIL_TTL_MS: i64 = 15_000;
 const SECTOR_LIMIT: usize = 500;
 const DETAIL_LIMIT: usize = 5;
 const DETAIL_CANDIDATE_LIMIT: usize = 30;
 
+const MARKET_INDEX_SPECS: &[(&str, &str, &str, bool)] = &[
+    ("s_sh000001", "上证指数", "cn", true),
+    ("s_sh000688", "科创50", "cn", true),
+    ("s_sz399006", "创业板指", "cn", true),
+    ("b_NKY", "日经225", "jk", false),
+    ("b_TOPIX", "东证指数", "jk", false),
+    ("b_KOSPI", "KOSPI", "jk", false),
+    ("b_KOSDAQ", "KOSDAQ", "jk", false),
+];
+
 #[derive(Default)]
 struct SectorFlowCache {
     rankings: HashMap<String, (i64, SectorFlowResponse)>,
     details: HashMap<String, (i64, SectorFlowDetail)>,
+    indices: Option<(i64, MarketIndicesResponse)>,
 }
 
 #[derive(Clone)]
@@ -165,6 +180,56 @@ impl SectorFlowClient {
         Ok(detail)
     }
 
+    pub async fn indices(&self, force: bool) -> Result<MarketIndicesResponse> {
+        if !force {
+            let cached = {
+                self.cache
+                    .lock()
+                    .await
+                    .indices
+                    .as_ref()
+                    .and_then(|(fetched_at, response)| {
+                        (now_ms() - *fetched_at <= INDICES_TTL_MS).then(|| response.clone())
+                    })
+            };
+            if let Some(response) = cached {
+                return Ok(response);
+            }
+        }
+
+        let list = MARKET_INDEX_SPECS
+            .iter()
+            .map(|(code, _, _, _)| *code)
+            .collect::<Vec<_>>()
+            .join(",");
+        let url = format!("{SINA_HQ_BASE}{list}");
+        let response = self
+            .http
+            .get(&url)
+            .header("Referer", SINA_HQ_REFERER)
+            .send()
+            .await
+            .with_context(|| format!("请求新浪指数行情失败：{url}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(anyhow!("新浪指数行情接口 HTTP {status}"));
+        }
+        let bytes = response.bytes().await.context("读取新浪指数行情响应失败")?;
+        let text = String::from_utf8_lossy(&bytes);
+        let indices = parse_market_indices(&text);
+        if indices.is_empty() {
+            return Err(anyhow!("新浪指数行情返回空数据"));
+        }
+
+        let result = MarketIndicesResponse {
+            generated_at: now_ms(),
+            indices,
+            source: "新浪财经行情".to_string(),
+        };
+        self.cache.lock().await.indices = Some((result.generated_at, result.clone()));
+        Ok(result)
+    }
+
     async fn get_array(&self, url: &str) -> Result<Vec<Value>> {
         let response = self
             .http
@@ -256,6 +321,60 @@ pub fn china_date_key(time_ms: i64) -> i32 {
                 .expect("epoch timestamp")
         });
     shifted.year() * 10_000 + shifted.month() as i32 * 100 + shifted.day() as i32
+}
+
+fn parse_market_indices(body: &str) -> Vec<MarketIndexItem> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for line in body.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("var hq_str_") else {
+            continue;
+        };
+        let Some((code, value_part)) = rest.split_once('=') else {
+            continue;
+        };
+        let inner = value_part
+            .trim()
+            .trim_end_matches(';')
+            .trim()
+            .trim_matches('"');
+        if inner.is_empty() {
+            continue;
+        }
+        let fields = inner.split(',').map(|s| s.trim().to_string()).collect();
+        map.insert(code.trim().to_string(), fields);
+    }
+
+    MARKET_INDEX_SPECS
+        .iter()
+        .filter_map(|(code, name, group, is_cn_simple)| {
+            let fields = map.get(*code)?;
+            if fields.len() < 4 {
+                return None;
+            }
+            let price = fields[1].parse::<f64>().ok()?;
+            let change = fields[2].parse::<f64>().ok()?;
+            let change_pct = fields[3].parse::<f64>().ok()?;
+            let updated_at_text = if *is_cn_simple {
+                None
+            } else {
+                fields
+                    .get(7)
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .or_else(|| fields.get(5).filter(|s| !s.is_empty()).cloned())
+            };
+            Some(MarketIndexItem {
+                code: (*code).to_string(),
+                name: (*name).to_string(),
+                group: (*group).to_string(),
+                price,
+                change,
+                change_pct,
+                updated_at_text,
+            })
+        })
+        .collect()
 }
 
 fn normalize_dimension(dimension: &str) -> Result<(&'static str, &'static str)> {
