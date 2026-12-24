@@ -1372,6 +1372,106 @@ function extractCandidateFibLegs(
   return results;
 }
 
+function resolveFibAnchorDetailIndex(
+  detailCandles: Candle[],
+  setup: FibSetupCandidate,
+  which: 'start' | 'end',
+  tickSize: number
+): number {
+  if (!detailCandles.length) return -1;
+  const targetIndex = which === 'start' ? setup.startIndex : setup.endIndex;
+  const targetCandle = which === 'start' ? setup.startCandle : setup.endCandle;
+  const firstDetail = detailCandles[0]!;
+  const isHigh = which === 'start' ? !setup.upwardSwing : setup.upwardSwing;
+  const targetPrice = isHigh ? setup.high : setup.low;
+  const priceTolerance = Math.max(setup.atr * 0.02, tickSize * 5);
+
+  const pickExtreme = (indices: number[]): { idx: number; diff: number } | null => {
+    if (!indices.length) return null;
+    let bestIdx = indices[0]!;
+    let bestVal = isHigh ? detailCandles[bestIdx]!.high : detailCandles[bestIdx]!.low;
+    for (let i = 1; i < indices.length; i += 1) {
+      const idx = indices[i]!;
+      const value = isHigh ? detailCandles[idx]!.high : detailCandles[idx]!.low;
+      if (isHigh ? value > bestVal : value < bestVal) {
+        bestVal = value;
+        bestIdx = idx;
+      }
+    }
+    return { idx: bestIdx, diff: Math.abs(bestVal - targetPrice) };
+  };
+
+  if (!setup.isHigherTimeframe) {
+    const exact = detailCandles.findIndex((item) => item.time_key === targetCandle.time_key);
+    if (exact >= 0) return exact;
+    if (targetCandle.time_key >= firstDetail.time_key) {
+      return detailCandles.findIndex((item) => item.time_key >= targetCandle.time_key);
+    }
+    return -1;
+  }
+
+  const tfConfig = timeframeConfigs[setup.timeframe];
+  const prevHtf = setup.candles[targetIndex - 1];
+  const nextHtf = setup.candles[targetIndex + 1];
+
+  // Collect detail bars belonging to the HTF candle.
+  let candidates: number[] = [];
+  if (setup.timeframe === '1D' && targetCandle.date > 0) {
+    for (let i = 0; i < detailCandles.length; i += 1) {
+      if (detailCandles[i]!.date === targetCandle.date) candidates.push(i);
+    }
+  } else if (tfConfig.calendar) {
+    const winStart = targetCandle.time_key;
+    const winEnd = nextHtf ? nextHtf.time_key : Infinity;
+    for (let i = 0; i < detailCandles.length; i += 1) {
+      const t = detailCandles[i]!.time_key;
+      if (t >= winStart && t < winEnd) candidates.push(i);
+    }
+  } else {
+    const winStart = prevHtf ? prevHtf.time_key : targetCandle.time_key - tfConfig.durationMs;
+    const winEnd = targetCandle.time_key;
+    for (let i = 0; i < detailCandles.length; i += 1) {
+      const t = detailCandles[i]!.time_key;
+      if (t > winStart && t <= winEnd) candidates.push(i);
+    }
+  }
+
+  let best = pickExtreme(candidates);
+  // If the primary window missed the true extreme (e.g. DST/timezone rollover mismatch between
+  // HTF and detail timestamps), widen by one neighboring HTF bar and pick the bar closest to it.
+  if (!best || best.diff > priceTolerance) {
+    const padMs = Math.max(tfConfig.durationMs, 24 * 60 * 60_000);
+    const wideStart = prevHtf ? Math.min(prevHtf.time_key, targetCandle.time_key - padMs) : targetCandle.time_key - padMs;
+    const wideEnd = nextHtf ? Math.max(nextHtf.time_key, targetCandle.time_key + padMs) : targetCandle.time_key + padMs;
+    const wideCandidates: number[] = [];
+    for (let i = 0; i < detailCandles.length; i += 1) {
+      const t = detailCandles[i]!.time_key;
+      if (t >= wideStart && t <= wideEnd) wideCandidates.push(i);
+    }
+    if (wideCandidates.length) {
+      let closestIdx = wideCandidates[0]!;
+      let closestDiff = Math.abs((isHigh ? detailCandles[closestIdx]!.high : detailCandles[closestIdx]!.low) - targetPrice);
+      for (let i = 1; i < wideCandidates.length; i += 1) {
+        const idx = wideCandidates[i]!;
+        const diff = Math.abs((isHigh ? detailCandles[idx]!.high : detailCandles[idx]!.low) - targetPrice);
+        if (diff < closestDiff) {
+          closestDiff = diff;
+          closestIdx = idx;
+        }
+      }
+      if (closestDiff <= priceTolerance && (!best || closestDiff < best.diff)) {
+        best = { idx: closestIdx, diff: closestDiff };
+      }
+    }
+  }
+
+  if (best) return best.idx;
+  if (targetCandle.time_key >= firstDetail.time_key) {
+    return detailCandles.findIndex((item) => item.time_key >= targetCandle.time_key);
+  }
+  return -1;
+}
+
 function renderFibonacciBundle(
   detailCandles: Candle[],
   prefix: string,
@@ -1380,7 +1480,6 @@ function renderFibonacciBundle(
   tickSize = 0.001
 ): ChartOverlayBundle | null {
   if (detailCandles.length < 2) return null;
-  const firstDetail = detailCandles[0]!;
   const lastDetail = detailCandles[detailCandles.length - 1]!;
 
   // Clip levels to the neighborhood of the visible price action: macro swings on HTF anchors
@@ -1399,19 +1498,15 @@ function renderFibonacciBundle(
   if (renderableLevels.length < 2) return null;
 
   // Snap horizontal projection inside detailCandles so HTF timestamps never create phantom axis slots.
+  // Resolve HTF swing anchors to the actual extreme detail bar inside the HTF bar window so
+  // `起点` / `终点` markers land on the wick that printed the Fib high/low instead of the first bar.
   // When the swing origin is older than the visible detail window the ray spans the full chart —
   // starting it mid-chart read as a rendering artifact rather than a meaningful boundary.
-  let plotStartIdx = 0;
-  let startVisibleInDetail = false;
-  if (setup.startCandle.time_key >= firstDetail.time_key) {
-    const found = detailCandles.findIndex((item) => item.time_key >= setup.startCandle.time_key);
-    plotStartIdx = found >= 0 ? Math.min(found, detailCandles.length - 2) : 0;
-    startVisibleInDetail = found >= 0;
-  }
+  const startDetailIdx = resolveFibAnchorDetailIndex(detailCandles, setup, 'start', tickSize);
+  const startVisibleInDetail = startDetailIdx >= 0;
+  const plotStartIdx = startVisibleInDetail ? Math.min(startDetailIdx, detailCandles.length - 2) : 0;
   const plotStartCandle = detailCandles[plotStartIdx]!;
-  const endDetailIdx = setup.endCandle.time_key >= firstDetail.time_key
-    ? detailCandles.findIndex((item) => item.time_key >= setup.endCandle.time_key)
-    : -1;
+  const endDetailIdx = resolveFibAnchorDetailIndex(detailCandles, setup, 'end', tickSize);
 
   const tfTag = setup.label ? `${setup.label} ` : '';
   const lines: ChartOverlayLine[] = [];
