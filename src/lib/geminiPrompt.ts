@@ -267,6 +267,22 @@ export function buildGeminiAnalysisPrompt(input: GeminiPromptInput): string {
     if (capParts.length) {
       flowLines.push(`- 个股资金流: ${capParts.join(' | ')}`);
     }
+    const tierPairs: string[] = [];
+    if (cap.super_large_inflow !== null && cap.super_large_outflow !== null) {
+      tierPairs.push(`超大单 买${formatAmountCompact(cap.super_large_inflow)}/卖${formatAmountCompact(cap.super_large_outflow)}`);
+    }
+    if (cap.large_inflow !== null && cap.large_outflow !== null) {
+      tierPairs.push(`大单 买${formatAmountCompact(cap.large_inflow)}/卖${formatAmountCompact(cap.large_outflow)}`);
+    }
+    if (cap.medium_inflow !== null && cap.medium_outflow !== null) {
+      tierPairs.push(`中单 买${formatAmountCompact(cap.medium_inflow)}/卖${formatAmountCompact(cap.medium_outflow)}`);
+    }
+    if (cap.small_inflow !== null && cap.small_outflow !== null) {
+      tierPairs.push(`小单 买${formatAmountCompact(cap.small_inflow)}/卖${formatAmountCompact(cap.small_outflow)}`);
+    }
+    if (tierPairs.length) {
+      flowLines.push(`- 买卖分档: ${tierPairs.join(' | ')}`);
+    }
   }
   if (flowLines.length) {
     sections.push(`# 实时盘口成交与个股资金\n${flowLines.join('\n')}`);

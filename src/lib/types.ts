@@ -167,6 +167,14 @@ export interface CapitalAnalysis {
   large_net_inflow: number | null;
   medium_net_inflow: number | null;
   small_net_inflow: number | null;
+  super_large_inflow: number | null;
+  super_large_outflow: number | null;
+  large_inflow: number | null;
+  large_outflow: number | null;
+  medium_inflow: number | null;
+  medium_outflow: number | null;
+  small_inflow: number | null;
+  small_outflow: number | null;
   main_net_change_15m: number | null;
   active_buy_amount: number | null;
   active_sell_amount: number | null;

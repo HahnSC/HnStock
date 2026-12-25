@@ -268,12 +268,24 @@
     parsed?: AgyStructuredPlan | null;
   }
 
-  function loadAgyCache(): Record<string, CachedAgyEntry> {
+  const MAX_AGY_HISTORY_PER_SYMBOL = 5;
+
+  function loadAgyCache(): Record<string, CachedAgyEntry[]> {
     try {
       const raw = readStorage(AGY_CACHE_STORAGE_KEY);
       if (!raw) return {};
-      const parsed = JSON.parse(raw) as Record<string, CachedAgyEntry>;
-      return parsed && typeof parsed === 'object' ? parsed : {};
+      const parsed = JSON.parse(raw) as Record<string, CachedAgyEntry | CachedAgyEntry[]>;
+      if (!parsed || typeof parsed !== 'object') return {};
+      const normalized: Record<string, CachedAgyEntry[]> = {};
+      for (const [sym, val] of Object.entries(parsed)) {
+        if (Array.isArray(val)) {
+          const valid = val.filter((item): item is CachedAgyEntry => Boolean(item && typeof item === 'object' && typeof item.output === 'string'));
+          if (valid.length) normalized[sym] = valid.slice(0, MAX_AGY_HISTORY_PER_SYMBOL);
+        } else if (val && typeof val === 'object' && typeof val.output === 'string') {
+          normalized[sym] = [val];
+        }
+      }
+      return normalized;
     } catch {
       return {};
     }
@@ -284,7 +296,9 @@
   let agyModels: AgyModelOption[] = [];
   let agyModelsLoading = false;
   let agyModelsError = '';
-  let agyCache: Record<string, CachedAgyEntry> = loadAgyCache();
+  let agyCache: Record<string, CachedAgyEntry[]> = loadAgyCache();
+  let agyViewIndex = 0;
+  let lastAgyViewSymbol = '';
   let agyStatus: AgyCliStatus | null = null;
   let agyRunning = false;
   let agyStartedAtMs = 0;
@@ -352,7 +366,7 @@
 
   function composeCurrentAgyPrompt(): string | null {
     if (!analysis) return null;
-    const prevEntry = agyCache[analysis.symbol] ?? null;
+    const prevEntry = agyCache[analysis.symbol]?.[0] ?? null;
     const prevPlan = prevEntry
       ? (prevEntry.parsed && Array.isArray(prevEntry.parsed.levels)
         ? prevEntry.parsed
@@ -431,8 +445,11 @@
           output: result.output,
           parsed
         };
-        const next = { ...agyCache, [analysis.symbol]: entry };
+        const existingList = agyCache[analysis.symbol] ?? [];
+        const nextList = [entry, ...existingList].slice(0, MAX_AGY_HISTORY_PER_SYMBOL);
+        const next = { ...agyCache, [analysis.symbol]: nextList };
         agyCache = next;
+        agyViewIndex = 0;
         strategyCardView = 'enhanced';
         showAgyModal = false;
         try {
@@ -471,7 +488,16 @@
     }
   }
 
-  $: activeAgyEntry = analysis ? agyCache[analysis.symbol] ?? null : null;
+  $: if ((analysis?.symbol ?? '') !== lastAgyViewSymbol) {
+    lastAgyViewSymbol = analysis?.symbol ?? '';
+    agyViewIndex = 0;
+  }
+
+  $: activeAgyHistory = analysis ? (agyCache[analysis.symbol] ?? []) : [];
+  $: clampedAgyViewIndex = activeAgyHistory.length
+    ? Math.min(Math.max(0, agyViewIndex), activeAgyHistory.length - 1)
+    : 0;
+  $: activeAgyEntry = activeAgyHistory[clampedAgyViewIndex] ?? null;
   $: activeAgyPlan = activeAgyEntry
     ? (activeAgyEntry.parsed && Array.isArray(activeAgyEntry.parsed.levels)
       ? activeAgyEntry.parsed
@@ -1320,6 +1346,23 @@
     nowMs
   );
   $: timeframeCountdown = formatTimeframeCountdown(activeTimeframeCandles, selectedTimeframe, nowMs);
+  $: capitalTierRows = analysis?.capital
+    ? [
+        { label: '超大单', buy: analysis.capital.super_large_inflow, sell: analysis.capital.super_large_outflow, net: analysis.capital.super_large_net_inflow },
+        { label: '大单', buy: analysis.capital.large_inflow, sell: analysis.capital.large_outflow, net: analysis.capital.large_net_inflow },
+        { label: '中单', buy: analysis.capital.medium_inflow, sell: analysis.capital.medium_outflow, net: analysis.capital.medium_net_inflow },
+        { label: '小单', buy: analysis.capital.small_inflow, sell: analysis.capital.small_outflow, net: analysis.capital.small_net_inflow }
+      ].filter((row) => row.buy !== null || row.sell !== null)
+    : [];
+
+  function tierBuyPct(buy: number | null, sell: number | null): number {
+    const b = Math.max(0, buy ?? 0);
+    const s = Math.max(0, sell ?? 0);
+    const total = b + s;
+    if (total <= 0) return 50;
+    return Math.max(4, Math.min(96, (b / total) * 100));
+  }
+
   $: activeSessionStats = sessionOpenStats(activeTimeframeCandles);
   $: globalQuoteStats = (() => {
     if (!analysis) return null;
@@ -3063,9 +3106,36 @@
               {#if activeAgyPlan}
                 <div class="strategy-action-card agy-enhanced-card">
                   <div class="strategy-action-header">
-                    <span class="strategy-title">
-                      {formatAgyModelLabel(activeAgyEntry.model ?? '', agyModels)} · {(activeAgyEntry.durationMs / 1000).toFixed(0)}s
-                    </span>
+                    <div class="agy-header-left">
+                      <span class="strategy-title">
+                        {formatAgyModelLabel(activeAgyEntry.model ?? '', agyModels)} · {(activeAgyEntry.durationMs / 1000).toFixed(0)}s
+                      </span>
+                      {#if activeAgyHistory.length > 1}
+                        <div class="agy-history-nav" aria-label="切换本次与历史 AI 分析">
+                          <button
+                            type="button"
+                            class="agy-nav-btn"
+                            disabled={clampedAgyViewIndex >= activeAgyHistory.length - 1}
+                            title="查看上一次分析"
+                            on:click={() => { agyViewIndex = Math.min(activeAgyHistory.length - 1, clampedAgyViewIndex + 1); }}
+                          >
+                            ‹
+                          </button>
+                          <span class="agy-nav-label">
+                            {clampedAgyViewIndex === 0 ? '本次' : clampedAgyViewIndex === 1 ? '上次' : `前${clampedAgyViewIndex}次`}
+                          </span>
+                          <button
+                            type="button"
+                            class="agy-nav-btn"
+                            disabled={clampedAgyViewIndex <= 0}
+                            title="查看更新一次分析"
+                            on:click={() => { agyViewIndex = Math.max(0, clampedAgyViewIndex - 1); }}
+                          >
+                            ›
+                          </button>
+                        </div>
+                      {/if}
+                    </div>
                     <em class={`strategy-badge tone-${activeAgyPlan.tone}`}>{activeAgyPlan.stanceLabel}</em>
                   </div>
                   {#if activeAgyPlan.headline}
@@ -3124,7 +3194,34 @@
               {:else}
                 <div class="inline-enhanced-report">
                   <div class="inline-enhanced-meta">
-                    <span>{formatTime(activeAgyEntry.computedAtMs)} · {(activeAgyEntry.durationMs / 1000).toFixed(1)}s</span>
+                    <div class="agy-header-left">
+                      <span>{formatTime(activeAgyEntry.computedAtMs)} · {(activeAgyEntry.durationMs / 1000).toFixed(1)}s</span>
+                      {#if activeAgyHistory.length > 1}
+                        <div class="agy-history-nav" aria-label="切换本次与历史 AI 分析">
+                          <button
+                            type="button"
+                            class="agy-nav-btn"
+                            disabled={clampedAgyViewIndex >= activeAgyHistory.length - 1}
+                            title="查看上一次分析"
+                            on:click={() => { agyViewIndex = Math.min(activeAgyHistory.length - 1, clampedAgyViewIndex + 1); }}
+                          >
+                            ‹
+                          </button>
+                          <span class="agy-nav-label">
+                            {clampedAgyViewIndex === 0 ? '本次' : clampedAgyViewIndex === 1 ? '上次' : `前${clampedAgyViewIndex}次`}
+                          </span>
+                          <button
+                            type="button"
+                            class="agy-nav-btn"
+                            disabled={clampedAgyViewIndex <= 0}
+                            title="查看更新一次分析"
+                            on:click={() => { agyViewIndex = Math.max(0, clampedAgyViewIndex - 1); }}
+                          >
+                            ›
+                          </button>
+                        </div>
+                      {/if}
+                    </div>
                     <div class="inline-enhanced-actions">
                       <button type="button" on:click={() => void copyAgyText('result')}>{agyCopied === 'result' ? '已复制' : '复制'}</button>
                       <button type="button" on:click={() => { showAgyModal = true; }}>放大</button>
@@ -3626,6 +3723,29 @@
               <div class="flow-row"><span>主动买</span><div class="bar"><i class="buy" style={`width:${barWidth(analysis.capital.active_buy_amount, analysis.capital.active_sell_amount, true)}%`}></i></div><strong>{formatAmount(analysis.capital.active_buy_amount)}</strong></div>
               <div class="flow-row"><span>主动卖</span><div class="bar"><i class="sell" style={`width:${barWidth(analysis.capital.active_buy_amount, analysis.capital.active_sell_amount, false)}%`}></i></div><strong>{formatAmount(analysis.capital.active_sell_amount)}</strong></div>
             </div>
+            {#if capitalTierRows.length}
+              <div class="tier-flow-box">
+                <div class="tier-flow-head">
+                  <span>买卖盘分档</span>
+                  <span>买盘</span>
+                  <span>买卖占比</span>
+                  <span>卖盘</span>
+                  <span>净额</span>
+                </div>
+                {#each capitalTierRows as row}
+                  <div class="tier-flow-row">
+                    <span class="tier-label">{row.label}</span>
+                    <strong class="up">{formatAmount(row.buy)}</strong>
+                    <div class="tier-split-bar" title={`买 ${tierBuyPct(row.buy, row.sell).toFixed(1)}% / 卖 ${(100 - tierBuyPct(row.buy, row.sell)).toFixed(1)}%`}>
+                      <i class="buy" style={`width:${tierBuyPct(row.buy, row.sell)}%`}></i>
+                      <i class="sell" style={`width:${100 - tierBuyPct(row.buy, row.sell)}%`}></i>
+                    </div>
+                    <strong class="down">{formatAmount(row.sell)}</strong>
+                    <strong class={signedClass(row.net)}>{formatAmount(row.net)}</strong>
+                  </div>
+                {/each}
+              </div>
+            {/if}
             <div class="capital-notes-grid">
               <div class="scroll-col">
                 <h4>资金证据</h4>

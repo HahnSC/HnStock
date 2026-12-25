@@ -478,6 +478,14 @@ pub fn analyze_capital(
     let mut large_net_inflow = None;
     let mut medium_net_inflow = None;
     let mut small_net_inflow = None;
+    let mut super_large_inflow = None;
+    let mut super_large_outflow = None;
+    let mut large_inflow = None;
+    let mut large_outflow = None;
+    let mut medium_inflow = None;
+    let mut medium_outflow = None;
+    let mut small_inflow = None;
+    let mut small_outflow = None;
     let mut main_net_change_15m = None;
 
     if let Some(value) = flow_value {
@@ -507,6 +515,14 @@ pub fn analyze_capital(
     if let Some(value) = distribution_value {
         if let Some(data) = value.get("data") {
             available = true;
+            super_large_inflow = json_f64(data, "capital_in_super");
+            super_large_outflow = json_f64(data, "capital_out_super");
+            large_inflow = json_f64(data, "capital_in_big");
+            large_outflow = json_f64(data, "capital_out_big");
+            medium_inflow = json_f64(data, "capital_in_mid");
+            medium_outflow = json_f64(data, "capital_out_mid");
+            small_inflow = json_f64(data, "capital_in_small");
+            small_outflow = json_f64(data, "capital_out_small");
             let dist_super = net_field(data, "capital_in_super", "capital_out_super");
             let dist_large = net_field(data, "capital_in_big", "capital_out_big");
             let dist_medium = net_field(data, "capital_in_mid", "capital_out_mid");
@@ -634,6 +650,14 @@ pub fn analyze_capital(
         large_net_inflow: large_net_inflow.map(round2),
         medium_net_inflow: medium_net_inflow.map(round2),
         small_net_inflow: small_net_inflow.map(round2),
+        super_large_inflow: super_large_inflow.map(round2),
+        super_large_outflow: super_large_outflow.map(round2),
+        large_inflow: large_inflow.map(round2),
+        large_outflow: large_outflow.map(round2),
+        medium_inflow: medium_inflow.map(round2),
+        medium_outflow: medium_outflow.map(round2),
+        small_inflow: small_inflow.map(round2),
+        small_outflow: small_outflow.map(round2),
         main_net_change_15m: main_net_change_15m.map(round2),
         active_buy_amount,
         active_sell_amount,
@@ -1192,5 +1216,13 @@ mod tests {
         assert_eq!(result.latest_total_net_inflow, Some(2800.0));
         assert_eq!(result.latest_main_net_inflow, Some(3000.0));
         assert_eq!(result.main_net_change_15m, Some(2250.0));
+        assert_eq!(result.super_large_inflow, Some(2500.0));
+        assert_eq!(result.super_large_outflow, Some(500.0));
+        assert_eq!(result.large_inflow, Some(1500.0));
+        assert_eq!(result.large_outflow, Some(500.0));
+        assert_eq!(result.medium_inflow, Some(700.0));
+        assert_eq!(result.medium_outflow, Some(500.0));
+        assert_eq!(result.small_inflow, Some(100.0));
+        assert_eq!(result.small_outflow, Some(500.0));
     }
 }

@@ -823,6 +823,68 @@ ul.risk {
   background: linear-gradient(90deg, #16a34a, #4ade80);
 }
 
+.tier-flow-box {
+  display: grid;
+  gap: 6px;
+  margin-top: 12px;
+  padding: 9px 10px;
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  border-radius: 10px;
+  background: rgba(15, 23, 34, 0.56);
+}
+
+.tier-flow-head,
+.tier-flow-row {
+  display: grid;
+  grid-template-columns: 48px 72px 1fr 72px 76px;
+  gap: 8px;
+  align-items: center;
+  font-size: 11px;
+}
+
+.tier-flow-head {
+  color: #6b8094;
+  font-size: 10px;
+}
+
+.tier-flow-head span:nth-child(2),
+.tier-flow-head span:nth-child(4),
+.tier-flow-head span:nth-child(5),
+.tier-flow-row strong {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.tier-flow-head span:nth-child(3) {
+  text-align: center;
+}
+
+.tier-label {
+  color: #cbd5e1;
+  font-weight: 600;
+}
+
+.tier-split-bar {
+  display: flex;
+  height: 8px;
+  overflow: hidden;
+  border-radius: 99px;
+  background: rgba(51, 65, 85, 0.7);
+}
+
+.tier-split-bar i {
+  display: block;
+  height: 100%;
+}
+
+.tier-split-bar i.buy {
+  background: linear-gradient(90deg, #dc2626, #f87171);
+}
+
+.tier-split-bar i.sell {
+  background: linear-gradient(90deg, #4ade80, #16a34a);
+}
+
 .errors {
   margin-top: 10px;
   color: #fca5a5;
@@ -2493,6 +2555,57 @@ ul.risk {
 
 .agy-enhanced-card {
   border-color: rgba(96, 165, 250, 0.36);
+}
+
+.agy-header-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.agy-history-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 3px;
+  border-radius: 6px;
+  background: rgba(15, 23, 36, 0.82);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+}
+
+.agy-nav-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: #cbd5e1;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.agy-nav-btn:hover:not(:disabled) {
+  background: rgba(96, 165, 250, 0.22);
+  color: #f8fafc;
+}
+
+.agy-nav-btn:disabled {
+  opacity: 0.32;
+  cursor: not-allowed;
+}
+
+.agy-nav-label {
+  padding: 0 2px;
+  color: #93c5fd;
+  font-size: 9.5px;
+  font-weight: 650;
+  white-space: nowrap;
 }
 
 .agy-headline {
