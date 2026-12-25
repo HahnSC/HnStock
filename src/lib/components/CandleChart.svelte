@@ -3,6 +3,7 @@
   import {
     CandlestickSeries,
     ColorType,
+    CrosshairMode,
     HistogramSeries,
     LineSeries,
     LineStyle,
@@ -164,6 +165,29 @@
   let bookScaleVolume = 0;
   let bookScaleAt = 0;
   let bookScaleKey = '';
+  let crosshairMagnet = false;
+
+  function setCrosshairMagnet(active: boolean) {
+    if (crosshairMagnet === active) return;
+    crosshairMagnet = active;
+    chart?.applyOptions({
+      crosshair: {
+        mode: active ? CrosshairMode.Magnet : CrosshairMode.Normal
+      }
+    });
+  }
+
+  const handleModifierKey = (event: KeyboardEvent) => {
+    setCrosshairMagnet(event.metaKey || event.ctrlKey);
+  };
+
+  const handlePointerModifier = (event: PointerEvent) => {
+    setCrosshairMagnet(event.metaKey || event.ctrlKey);
+  };
+
+  const handleWindowBlur = () => {
+    setCrosshairMagnet(false);
+  };
 
   $: activeColors = getCandleColorScheme(colorScheme);
   $: latestCandle = candles.at(-1) ?? null;
@@ -266,6 +290,7 @@
         horzLines: { color: 'rgba(148, 163, 184, 0.08)' }
       },
       crosshair: {
+        mode: CrosshairMode.Normal,
         vertLine: { color: 'rgba(125, 211, 252, 0.45)' },
         horzLine: { color: 'rgba(125, 211, 252, 0.45)' }
       },
@@ -338,6 +363,10 @@
       }
     });
     resizeObserver.observe(container);
+    window.addEventListener('keydown', handleModifierKey);
+    window.addEventListener('keyup', handleModifierKey);
+    window.addEventListener('blur', handleWindowBlur);
+    container.addEventListener('pointermove', handlePointerModifier, { passive: true });
     chart.timeScale().subscribeVisibleLogicalRangeChange(handleVisibleRangeChange);
     chart.subscribeClick(handleChartClick);
     updateSeries();
@@ -353,6 +382,10 @@
       if (registry) delete registry[viewScaleKey || 'default'];
     }
     if (edgeRetryTimer) clearTimeout(edgeRetryTimer);
+    window.removeEventListener('keydown', handleModifierKey);
+    window.removeEventListener('keyup', handleModifierKey);
+    window.removeEventListener('blur', handleWindowBlur);
+    container?.removeEventListener('pointermove', handlePointerModifier);
     resizeObserver?.disconnect();
     chart?.timeScale().unsubscribeVisibleLogicalRangeChange(handleVisibleRangeChange);
     chart?.unsubscribeClick(handleChartClick);
