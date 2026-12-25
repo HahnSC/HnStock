@@ -2327,6 +2327,7 @@ function priceActionOverlay(
   const medianRange = median(recentRanges) ?? Math.max(tickSize * 4, latest.close * 0.0015);
   const latestAtr = Math.max(atrSeries.at(-1) ?? medianRange, tickSize * 2);
 
+  // Track latest bar's regime strictly causally for the regime badge.
   const regime = classifyPriceActionRegime(window, latestAtr);
   if (!compactLabels && !subminute) {
     events.push({
@@ -2341,12 +2342,6 @@ function priceActionOverlay(
       direction: regime.direction
     });
   }
-
-  // Recent range bounds for middle-of-range ("barbed wire") chop suppression
-  const rangeSlice = window.slice(-36);
-  const rangeHigh36 = Math.max(...rangeSlice.map((item) => item.high));
-  const rangeLow36 = Math.min(...rangeSlice.map((item) => item.low));
-  const rangeSpan36 = Math.max(rangeHigh36 - rangeLow36, tickSize);
 
   const locationTol = Math.max(latestAtr * 0.35, tickSize * 3);
   const findLevelMatch = (low: number, high: number, requiredKind: 'support' | 'resistance'): KeyLevelZone | null => {
@@ -2373,6 +2368,7 @@ function priceActionOverlay(
     target: number;
     origin: number;
     breakoutLevel: number;
+    atrAtBreakout: number;
     direction: 'up' | 'down';
   } | null = null;
 
@@ -2400,8 +2396,18 @@ function priceActionOverlay(
     const closePosition = (candle.close - candle.low) / range;
     const bullish = candle.close > candle.open;
     const bearish = candle.close < candle.open;
+    // Causal range & regime computed strictly up to `index` to avoid look-ahead repainting.
+    const causalRangeSlice = window.slice(Math.max(0, index - 35), index + 1);
+    let rangeHigh36 = -Infinity;
+    let rangeLow36 = Infinity;
+    for (const bar of causalRangeSlice) {
+      if (bar.high > rangeHigh36) rangeHigh36 = bar.high;
+      if (bar.low < rangeLow36) rangeLow36 = bar.low;
+    }
+    const rangeSpan36 = Math.max(rangeHigh36 - rangeLow36, tickSize);
+    const barRegime = classifyPriceActionRegime(window.slice(Math.max(0, index - 41), index + 1), barAtr);
     const posInRange36 = (candle.close - rangeLow36) / rangeSpan36;
-    const inRangeChopCenter = regime.direction === 'flat' && posInRange36 > 0.32 && posInRange36 < 0.68;
+    const inRangeChopCenter = barRegime.direction === 'flat' && posInRange36 > 0.32 && posInRange36 < 0.68;
 
     // 1. Trend Bars & Surprise Bars (suppress ordinary trend bars on subminute noise)
     const surpriseThreshold = subminute ? 2.4 : 2.1;
@@ -2445,7 +2451,7 @@ function priceActionOverlay(
         && supportHit.weight >= 2.2
         && lowerWick / range >= 0.52
         && closePosition >= 0.58
-        && !(regime.tight && regime.direction === 'down' && emaExtensionAtr < 1.8)
+        && !(barRegime.tight && barRegime.direction === 'down' && emaExtensionAtr < 1.8)
       ) {
         events.push({
           kind: 'bull-rejection',
@@ -2465,7 +2471,7 @@ function priceActionOverlay(
         && resistanceHit.weight >= 2.2
         && upperWick / range >= 0.52
         && closePosition <= 0.42
-        && !(regime.tight && regime.direction === 'up' && emaExtensionAtr < 1.8)
+        && !(barRegime.tight && barRegime.direction === 'up' && emaExtensionAtr < 1.8)
       ) {
         events.push({
           kind: 'bear-rejection',
@@ -2486,10 +2492,10 @@ function priceActionOverlay(
     const supportContext = findLevelMatch(Math.min(candle.low, previous.low), candle.close, 'support');
     const resistanceContext = findLevelMatch(candle.close, Math.max(candle.high, previous.high), 'resistance');
     const bullLocationValid = !inRangeChopCenter
-      && !(regime.tight && regime.direction === 'down' && emaExtensionAtr < 2.1)
+      && !(barRegime.tight && barRegime.direction === 'down' && emaExtensionAtr < 2.1)
       && (supportContext !== null || emaExtensionAtr >= 2.0 || (!subminute && range >= barAtr * 1.75 && posInRange36 <= 0.25));
     const bearLocationValid = !inRangeChopCenter
-      && !(regime.tight && regime.direction === 'up' && emaExtensionAtr < 2.1)
+      && !(barRegime.tight && barRegime.direction === 'up' && emaExtensionAtr < 2.1)
       && (resistanceContext !== null || emaExtensionAtr >= 2.0 || (!subminute && range >= barAtr * 1.75 && posInRange36 >= 0.75));
 
     const previousBody = Math.abs(previous.close - previous.open);
@@ -2637,6 +2643,7 @@ function priceActionOverlay(
 
       if (
         index - lastBullBreakoutIdx >= 6
+        && bullish
         && candle.close > priorHigh + breakoutMargin
         && previous.close <= priorHigh + breakoutMargin * 0.5
         && range >= barAtr * 1.15
@@ -2656,14 +2663,15 @@ function priceActionOverlay(
           size: 0.68,
           direction: 'up'
         });
-        const legLow = Math.min(...window.slice(Math.max(0, index - 14), index + 1).map((item) => item.low));
-        const height = candle.close - legLow;
+        const legLow = Math.min(...window.slice(Math.max(0, index - 14), index).map((item) => item.low));
+        const height = priorHigh - legLow;
         if (height > barAtr * 1.6 && height < barAtr * 12) {
           measuredMove = {
             index,
             target: priorHigh + height,
             origin: legLow,
             breakoutLevel: priorHigh,
+            atrAtBreakout: barAtr,
             direction: 'up'
           };
         }
@@ -2671,6 +2679,7 @@ function priceActionOverlay(
 
       if (
         index - lastBearBreakoutIdx >= 6
+        && bearish
         && candle.close < priorLow - breakoutMargin
         && previous.close >= priorLow - breakoutMargin * 0.5
         && range >= barAtr * 1.15
@@ -2690,14 +2699,15 @@ function priceActionOverlay(
           size: 0.68,
           direction: 'down'
         });
-        const legHigh = Math.max(...window.slice(Math.max(0, index - 14), index + 1).map((item) => item.high));
-        const height = legHigh - candle.close;
+        const legHigh = Math.max(...window.slice(Math.max(0, index - 14), index).map((item) => item.high));
+        const height = legHigh - priorLow;
         if (height > barAtr * 1.6 && height < barAtr * 12) {
           measuredMove = {
             index,
             target: priorLow - height,
             origin: legHigh,
             breakoutLevel: priorLow,
+            atrAtBreakout: barAtr,
             direction: 'down'
           };
         }
@@ -2806,7 +2816,7 @@ function priceActionOverlay(
     for (let k = measuredMove.index + 1; k < window.length; k += 1) {
       const c = window[k]!;
       if (measuredMove.direction === 'up') {
-        if (c.close < Math.max(measuredMove.origin, measuredMove.breakoutLevel - latestAtr * 0.9)) {
+        if (c.close < Math.max(measuredMove.origin, measuredMove.breakoutLevel - measuredMove.atrAtBreakout * 0.9)) {
           invalidated = true;
           break;
         }
@@ -2814,7 +2824,7 @@ function priceActionOverlay(
           reachedAt = k;
         }
       } else {
-        if (c.close > Math.min(measuredMove.origin, measuredMove.breakoutLevel + latestAtr * 0.9)) {
+        if (c.close > Math.min(measuredMove.origin, measuredMove.breakoutLevel + measuredMove.atrAtBreakout * 0.9)) {
           invalidated = true;
           break;
         }
@@ -2829,7 +2839,7 @@ function priceActionOverlay(
       const breakoutCandle = window[measuredMove.index]!;
       const measuredLine = makeLine(
         `${prefix}-pa-measured-move`,
-        'Measured Move',
+        'MM目标',
         '#c084fc',
         [point(breakoutCandle, measuredMove.target), point(latest, measuredMove.target)],
         'dashed',
@@ -3027,14 +3037,15 @@ function classicalPatternSignals(
         && !playedOut
         && !closeBeyondSince(peak, h2.index, 'up', atr * 0.15)
       ) {
+        const confirmed = closeBeyondSince(mid.price, h2.index, 'down', Math.max(atr * 0.1, tickSize));
         events.push({
           kind: 'double-top',
           index: h2.index,
-          label: '双顶',
+          label: confirmed ? '双顶' : '潜在双顶',
           color: '#fb7185',
           position: 'aboveBar',
           shape: 'square',
-          priority: 5,
+          priority: confirmed ? 6 : 4,
           size: 0.6,
           direction: 'down'
         });
@@ -3043,7 +3054,7 @@ function classicalPatternSignals(
           startIndex: mid.index,
           startValue: mid.price,
           endValue: mid.price,
-          label: '双顶颈线',
+          label: confirmed ? '双顶颈线' : '潜在双顶颈线',
           color: '#fb7185'
         });
       }
@@ -3071,14 +3082,15 @@ function classicalPatternSignals(
         && !playedOut
         && !closeBeyondSince(trough, l2.index, 'down', atr * 0.15)
       ) {
+        const confirmed = closeBeyondSince(mid.price, l2.index, 'up', Math.max(atr * 0.1, tickSize));
         events.push({
           kind: 'double-bottom',
           index: l2.index,
-          label: '双底',
+          label: confirmed ? '双底' : '潜在双底',
           color: '#34d399',
           position: 'belowBar',
           shape: 'square',
-          priority: 5,
+          priority: confirmed ? 6 : 4,
           size: 0.6,
           direction: 'up'
         });
@@ -3087,7 +3099,7 @@ function classicalPatternSignals(
           startIndex: mid.index,
           startValue: mid.price,
           endValue: mid.price,
-          label: '双底颈线',
+          label: confirmed ? '双底颈线' : '潜在双底颈线',
           color: '#34d399'
         });
       }
@@ -3109,8 +3121,10 @@ function classicalPatternSignals(
       const neckLevel = (m1.price + m2.price) / 2;
       const headHeight = h2.price - neckLevel;
       const playedOut = lastClose < neckLevel - headHeight * 1.5;
+      const rangePosition = (Math.min(h1.price, h2.price, h3.price) - windowLow) / windowRange;
       if (
-        h2.price - Math.max(h1.price, h3.price) >= headEdge
+        rangePosition >= 0.55
+        && h2.price - Math.max(h1.price, h3.price) >= headEdge
         && Math.abs(h1.price - h3.price) <= shoulderTolerance
         && Math.min(h1.price, h2.price) - m1.price >= minTroughDepth
         && Math.min(h2.price, h3.price) - m2.price >= minTroughDepth
@@ -3119,25 +3133,27 @@ function classicalPatternSignals(
         && !playedOut
         && !closeBeyondSince(h2.price, h3.index, 'up', atr * 0.15)
       ) {
+        const span = Math.max(1, m2.index - m1.index);
+        const slope = (m2.price - m1.price) / span;
+        const neckAtEnd = m2.price + slope * (latestIndex - m2.index);
+        const confirmed = lastClose < neckAtEnd - Math.max(atr * 0.1, tickSize);
         events.push({
           kind: 'head-shoulders-top',
           index: h3.index,
-          label: '头肩顶',
+          label: confirmed ? '头肩顶' : '潜在头肩顶',
           color: '#f87171',
           position: 'aboveBar',
           shape: 'square',
-          priority: 6,
+          priority: confirmed ? 6 : 4,
           size: 0.66,
           direction: 'down'
         });
-        const span = Math.max(1, m2.index - m1.index);
-        const slope = (m2.price - m1.price) / span;
         necklines.push({
           kind: 'hs-top',
           startIndex: m1.index,
           startValue: m1.price,
-          endValue: m2.price + slope * (latestIndex - m2.index),
-          label: '头肩顶颈线',
+          endValue: neckAtEnd,
+          label: confirmed ? '头肩顶颈线' : '潜在头肩顶颈线',
           color: '#f87171'
         });
       }
@@ -3158,8 +3174,10 @@ function classicalPatternSignals(
       const neckLevel = (m1.price + m2.price) / 2;
       const headHeight = neckLevel - l2.price;
       const playedOut = lastClose > neckLevel + headHeight * 1.5;
+      const rangePosition = (windowHigh - Math.max(l1.price, l2.price, l3.price)) / windowRange;
       if (
-        Math.min(l1.price, l3.price) - l2.price >= headEdge
+        rangePosition >= 0.55
+        && Math.min(l1.price, l3.price) - l2.price >= headEdge
         && Math.abs(l1.price - l3.price) <= shoulderTolerance
         && m1.price - Math.max(l1.price, l2.price) >= minTroughDepth
         && m2.price - Math.max(l2.price, l3.price) >= minTroughDepth
@@ -3168,25 +3186,27 @@ function classicalPatternSignals(
         && !playedOut
         && !closeBeyondSince(l2.price, l3.index, 'down', atr * 0.15)
       ) {
+        const span = Math.max(1, m2.index - m1.index);
+        const slope = (m2.price - m1.price) / span;
+        const neckAtEnd = m2.price + slope * (latestIndex - m2.index);
+        const confirmed = lastClose > neckAtEnd + Math.max(atr * 0.1, tickSize);
         events.push({
           kind: 'head-shoulders-bottom',
           index: l3.index,
-          label: '头肩底',
+          label: confirmed ? '头肩底' : '潜在头肩底',
           color: '#4ade80',
           position: 'belowBar',
           shape: 'square',
-          priority: 6,
+          priority: confirmed ? 6 : 4,
           size: 0.66,
           direction: 'up'
         });
-        const span = Math.max(1, m2.index - m1.index);
-        const slope = (m2.price - m1.price) / span;
         necklines.push({
           kind: 'hs-bottom',
           startIndex: m1.index,
           startValue: m1.price,
-          endValue: m2.price + slope * (latestIndex - m2.index),
-          label: '头肩底颈线',
+          endValue: neckAtEnd,
+          label: confirmed ? '头肩底颈线' : '潜在头肩底颈线',
           color: '#4ade80'
         });
       }
@@ -3806,6 +3826,991 @@ export function buildVolumeComparison(candles: Candle[]): VolumeComparison {
     same_period_average: samePeriodAverage,
     ratio: samePeriodAverage && latestSamePeriod ? latestSamePeriod / samePeriodAverage : null
   };
+}
+
+export type TargetPriceMode =
+  | 'trend-bull'
+  | 'trend-bear'
+  | 'reversal-bull'
+  | 'reversal-bear'
+  | 'range';
+
+export type TargetPriceStatus = 'active' | 'reached-t1' | 'reached-t2' | 'invalidated';
+
+export interface TargetPricePlan {
+  mode: TargetPriceMode;
+  modeLabel: string;
+  target1: number | null;
+  target2: number | null;
+  invalidation: number | null;
+  risk: number | null;
+  rr1: number | null;
+  rr2: number | null;
+  lowRrWarning: boolean;
+  t1Confluent: boolean;
+  t2Confluent: boolean;
+  t1Source: string;
+  t2Source: string;
+  atr: number;
+  anchorBarTimeKey: number;
+  anchorBarDate: number;
+  anchorBarClose: number;
+  lines: ChartOverlayLine[];
+}
+
+export interface TargetPriceOptions {
+  directionBias?: number;
+  htfBias?: number;
+  vwap?: number | null;
+  keyPrefix?: string;
+  htfObstacles?: number[];
+  pivotWidth?: number;
+  strategyPlan?: MultiTimeframeActionPlan | null;
+}
+
+export type StrategySignalTone = 'bull' | 'bear' | 'warn' | 'neutral';
+
+export interface StrategySignalChip {
+  label: string;
+  value: string;
+  tone: StrategySignalTone;
+}
+
+export interface StrategyPriceZone {
+  label: string;
+  low: number;
+  high: number;
+  sources: string[];
+  hint: string;
+}
+
+export interface MultiTimeframeActionInput {
+  candles5m: Candle[];
+  candles15m: Candle[];
+  candles60m: Candle[];
+  dailyCandles: Candle[];
+  activeCandles?: Candle[];
+  livePrice?: number | null;
+  symbol?: string;
+  priceDigits?: number;
+  volumeSupported?: boolean;
+  dailyDirectionScore?: number;
+}
+
+export interface MultiTimeframeActionPlan {
+  ready: boolean;
+  framesUsed: string[];
+  missingFrames: string[];
+  bias: 'bull' | 'bear' | 'neutral';
+  biasLabel: string;
+  actionBadge: string;
+  actionTone: StrategySignalTone;
+  signals: StrategySignalChip[];
+  sellZone: StrategyPriceZone | null;
+  buyZone1: StrategyPriceZone | null;
+  buyZone2: StrategyPriceZone | null;
+  confirmAddPrice: number | null;
+  confirmAddCondition: string;
+  riskCutPrice: number | null;
+  riskCutCondition: string;
+  invalidationPrice: number | null;
+  invalidationCondition: string;
+  rules: string[];
+  target1: number | null;
+  target2: number | null;
+  t1Confluent: boolean;
+  t2Confluent: boolean;
+}
+
+interface CandidateLevel {
+  price: number;
+  source: string;
+  weight: number;
+}
+
+function extractAbcdCandidates(
+  swings: Pivot[],
+  direction: 'down' | 'up',
+  labelPrefix: string,
+  refPrice: number
+): CandidateLevel[] {
+  const out: CandidateLevel[] = [];
+  if (swings.length < 3) return out;
+  const last = swings[swings.length - 1]!;
+  if (direction === 'down') {
+    let h1: Pivot | null = null;
+    let l1: Pivot | null = null;
+    let h2: Pivot | null = null;
+    if (last.type === 'low' && swings.length >= 4) {
+      h1 = swings[swings.length - 4]!;
+      l1 = swings[swings.length - 3]!;
+      h2 = swings[swings.length - 2]!;
+    } else if (last.type === 'high' && swings.length >= 3) {
+      h1 = swings[swings.length - 3]!;
+      l1 = swings[swings.length - 2]!;
+      h2 = swings[swings.length - 1]!;
+    }
+    if (h1 && l1 && h2 && h1.type === 'high' && l1.type === 'low' && h2.type === 'high') {
+      const leg1 = h1.price - l1.price;
+      if (leg1 > 0) {
+        const mm618 = h2.price - leg1 * 0.618;
+        const mm100 = h2.price - leg1;
+        const mm1272 = h2.price - leg1 * 1.272;
+        if (mm618 > 0 && mm618 < refPrice) out.push({ price: mm618, source: `${labelPrefix} MM0.618`, weight: 2.2 });
+        if (mm100 > 0 && mm100 < refPrice) out.push({ price: mm100, source: `${labelPrefix} MM1.0`, weight: 2.8 });
+        if (mm1272 > 0 && mm1272 < refPrice) out.push({ price: mm1272, source: `${labelPrefix} MM1.272`, weight: 1.8 });
+      }
+    }
+  } else {
+    let l1: Pivot | null = null;
+    let h1: Pivot | null = null;
+    let l2: Pivot | null = null;
+    if (last.type === 'high' && swings.length >= 4) {
+      l1 = swings[swings.length - 4]!;
+      h1 = swings[swings.length - 3]!;
+      l2 = swings[swings.length - 2]!;
+    } else if (last.type === 'low' && swings.length >= 3) {
+      l1 = swings[swings.length - 3]!;
+      h1 = swings[swings.length - 2]!;
+      l2 = swings[swings.length - 1]!;
+    }
+    if (l1 && h1 && l2 && l1.type === 'low' && h1.type === 'high' && l2.type === 'low') {
+      const leg1 = h1.price - l1.price;
+      if (leg1 > 0) {
+        const mm618 = l2.price + leg1 * 0.618;
+        const mm100 = l2.price + leg1;
+        const mm1272 = l2.price + leg1 * 1.272;
+        if (mm618 > refPrice) out.push({ price: mm618, source: `${labelPrefix} MM0.618`, weight: 2.2 });
+        if (mm100 > refPrice) out.push({ price: mm100, source: `${labelPrefix} MM1.0`, weight: 2.8 });
+        if (mm1272 > refPrice) out.push({ price: mm1272, source: `${labelPrefix} MM1.272`, weight: 1.8 });
+      }
+    }
+  }
+  return out;
+}
+
+function clusterPriceZones(
+  candidates: CandidateLevel[],
+  tolerance: number,
+  direction: 'down' | 'up',
+  refPrice: number,
+  maxZones = 2
+): StrategyPriceZone[] {
+  const filtered = candidates
+    .filter((item) => Number.isFinite(item.price) && item.price > 0)
+    .filter((item) => (direction === 'down' ? item.price < refPrice - tolerance * 0.15 : item.price > refPrice + tolerance * 0.15))
+    .sort((a, b) => (direction === 'down' ? b.price - a.price : a.price - b.price));
+
+  const clusters: { low: number; high: number; sources: string[]; weight: number }[] = [];
+  for (const item of filtered) {
+    const existing = clusters.find(
+      (c) => item.price >= c.low - tolerance && item.price <= c.high + tolerance && Math.max(c.high, item.price) - Math.min(c.low, item.price) <= tolerance * 1.6
+    );
+    if (existing) {
+      existing.low = Math.min(existing.low, item.price);
+      existing.high = Math.max(existing.high, item.price);
+      if (!existing.sources.includes(item.source)) existing.sources.push(item.source);
+      existing.weight += item.weight;
+    } else {
+      clusters.push({ low: item.price, high: item.price, sources: [item.source], weight: item.weight });
+    }
+  }
+
+  return clusters.slice(0, maxZones).map((c, idx) => ({
+    label: direction === 'down' ? (idx === 0 ? '第一接回区' : '第二接回区') : (idx === 0 ? '第一卖出区' : '第二卖出区'),
+    low: c.low,
+    high: c.high,
+    sources: c.sources.slice(0, 3),
+    hint: c.sources.length >= 2 ? '多周期共振' : '单周期结构'
+  }));
+}
+
+/**
+ * Multi-timeframe quantitative strategy engine:
+ * 1D (macro direction & Fib/swing bounds)
+ * -> 60m (primary wave structure & core targets) + 15m (confluence & turning-point confirmation)
+ * -> 5m (intraday volume expansion, hold/break confirmation, execution & risk-cut triggers)
+ * Excludes noisy subminute (10s/30s), non-pushable (10m/240m), and coarse (1M) series.
+ */
+export function buildMultiTimeframeActionPlan(
+  input: MultiTimeframeActionInput
+): MultiTimeframeActionPlan {
+  const c5 = input.candles5m ?? [];
+  const c15 = input.candles15m ?? [];
+  const c60 = input.candles60m ?? [];
+  const cD = input.dailyCandles ?? [];
+  const fallback = input.activeCandles ?? [];
+
+  const framesUsed: string[] = [];
+  const missingFrames: string[] = [];
+  if (cD.length >= 12) framesUsed.push('1D'); else missingFrames.push('1D');
+  if (c60.length >= 12) framesUsed.push('60m'); else missingFrames.push('60m');
+  if (c15.length >= 12) framesUsed.push('15m'); else missingFrames.push('15m');
+  if (c5.length >= 12) framesUsed.push('5m'); else missingFrames.push('5m');
+
+  const refSeries = c5.length ? c5 : c15.length ? c15 : c60.length ? c60 : cD.length ? cD : fallback;
+  const latestBar = refSeries[refSeries.length - 1];
+  const refPrice = input.livePrice && input.livePrice > 0 ? input.livePrice : (latestBar?.close ?? 0);
+
+  if (!(refPrice > 0) || (c60.length < 12 && c15.length < 12 && c5.length < 12)) {
+    return {
+      ready: false,
+      framesUsed,
+      missingFrames,
+      bias: 'neutral',
+      biasLabel: '数据加载中',
+      actionBadge: '等待多周期数据',
+      actionTone: 'neutral',
+      signals: [],
+      sellZone: null,
+      buyZone1: null,
+      buyZone2: null,
+      confirmAddPrice: null,
+      confirmAddCondition: '',
+      riskCutPrice: null,
+      riskCutCondition: '',
+      invalidationPrice: null,
+      invalidationCondition: '',
+      rules: ['等待 60m / 15m / 5m K 线加载完成后生成定量操作提示。'],
+      target1: null,
+      target2: null,
+      t1Confluent: false,
+      t2Confluent: false
+    };
+  }
+
+  const digits = input.priceDigits ?? inferPriceDigits(refSeries);
+  const tickSize = Math.pow(10, -Math.max(0, Math.min(8, digits)));
+  const fmt = (val: number) => val.toFixed(digits);
+  const fmtZone = (z: StrategyPriceZone) =>
+    Math.abs(z.high - z.low) <= tickSize * 0.5 ? fmt(z.low) : `${fmt(z.low)} ~ ${fmt(z.high)}`;
+  const symbol = input.symbol ?? '';
+  const volumeSupported = input.volumeSupported ?? refSeries.some((c) => c.volume > 0);
+
+  const assess60 = c60.length >= 12 ? assessTimeframeSwings(c60, tickSize) : null;
+  const assess15 = c15.length >= 12 ? assessTimeframeSwings(c15, tickSize) : null;
+  const assess5 = c5.length >= 12 ? assessTimeframeSwings(c5, tickSize) : null;
+
+  const atr60 = assess60 ? Math.max(assess60.atr, tickSize * 3) : (assess15 ? Math.max(assess15.atr * 1.8, tickSize * 3) : Math.max(computeLatestAtr(refSeries, 14, tickSize), tickSize * 3));
+  const atr5 = assess5 ? Math.max(assess5.atr, tickSize * 2) : Math.max(atr60 * 0.3, tickSize * 2);
+
+  const rsi60 = c60.length >= 16 ? computeWilderRsi(c60, 14) : null;
+  const rsi15 = c15.length >= 16 ? computeWilderRsi(c15, 14) : null;
+  const ema20DistAtr60 = assess60?.ema20 && assess60.atr > 0 ? (refPrice - assess60.ema20) / assess60.atr : 0;
+  const ema20DistAtr15 = assess15?.ema20 && assess15.atr > 0 ? (refPrice - assess15.ema20) / assess15.atr : 0;
+
+  const swings60 = c60.length >= 12 ? alternatingPivots(extractZigZagSwings(c60.slice(-260), 1.9, 2, tickSize)) : [];
+  const swings15 = c15.length >= 12 ? alternatingPivots(extractZigZagSwings(c15.slice(-260), 1.9, 2, tickSize)) : [];
+  const swings1D = cD.length >= 16 ? alternatingPivots(extractZigZagSwings(cD.slice(-180), 1.9, 2, tickSize)) : [];
+
+  // Previous completed daily bar (PDH / PDL)
+  const latestDate = latestBar?.date ?? 0;
+  let prevDayHigh: number | null = null;
+  let prevDayLow: number | null = null;
+  for (let i = cD.length - 1; i >= 0; i -= 1) {
+    const d = cD[i]!;
+    if (latestDate > 0 && d.date >= latestDate) continue;
+    prevDayHigh = d.high;
+    prevDayLow = d.low;
+    break;
+  }
+
+  // 5m execution metrics: 20-bar range, today's low/high, VWAP, EMA20, volume expansion
+  const c5Prior = c5.length >= 21 ? c5.slice(-21, -1) : c5.slice(0, -1);
+  const rangeHigh20 = c5Prior.length ? Math.max(...c5Prior.map((b) => b.high)) : refPrice;
+  const rangeLow20 = c5Prior.length ? Math.min(...c5Prior.map((b) => b.low)) : refPrice;
+  const todayDateKey = latestBar ? candleDateKey(latestBar, symbol) : 0;
+  const todayBars5 = todayDateKey > 0 ? c5.filter((b) => candleDateKey(b, symbol) === todayDateKey) : [];
+  const intradayLow = todayBars5.length ? Math.min(...todayBars5.map((b) => b.low)) : rangeLow20;
+  const intradayHigh = todayBars5.length ? Math.max(...todayBars5.map((b) => b.high)) : rangeHigh20;
+  const vwap5 = volumeSupported && c5.length >= 2 ? (computeSessionVwap(c5, symbol)?.latest ?? null) : null;
+  const ema20_5 = assess5?.ema20 ?? null;
+
+  // Volume expansion check on 5m (latest completed bar vs prior 20-bar average)
+  const volRatio5 = volumeSupported && c5.length >= 22 ? computeVolumeRatio(c5, 1, 20) : null;
+  const isVolumeExpanded = volRatio5 !== null && volRatio5 >= 1.45;
+  const isVolumeShrunk = volRatio5 !== null && volRatio5 <= 0.65;
+
+  // 15m turning-point detection on latest completed 15m bars
+  let pivot15mState: 'stop-fall' | 'stall-top' | 'none' = 'none';
+  if (c15.length >= 3) {
+    const last15 = c15[c15.length - 1]!;
+    const prev15 = c15[c15.length - 2]!;
+    const rng15 = Math.max(last15.high - last15.low, tickSize);
+    const lowerWickRatio = (Math.min(last15.open, last15.close) - last15.low) / rng15;
+    const upperWickRatio = (last15.high - Math.max(last15.open, last15.close)) / rng15;
+    const closePos = (last15.close - last15.low) / rng15;
+    if (
+      (lowerWickRatio >= 0.42 && closePos >= 0.55)
+      || last15.close > prev15.high
+      || (last15.low >= prev15.low && last15.close > last15.open && prev15.close <= prev15.open)
+    ) {
+      pivot15mState = 'stop-fall';
+    } else if (
+      (upperWickRatio >= 0.42 && closePos <= 0.45)
+      || last15.close < prev15.low
+      || (last15.high <= prev15.high && last15.close < last15.open && prev15.close >= prev15.open)
+    ) {
+      pivot15mState = 'stall-top';
+    }
+  }
+
+  // Composite directional bias driven by 60m + 15m + 1D
+  const score60 = assess60?.score ?? 0;
+  const score15 = assess15?.score ?? 0;
+  const score1D = input.dailyDirectionScore ?? 0;
+  const weightedBias = score60 * 0.5 + score15 * 0.3 + score1D * 0.2;
+  const bias: 'bull' | 'bear' | 'neutral' =
+    weightedBias <= -12 || (score60 <= -20 && score15 <= -15)
+      ? 'bear'
+      : weightedBias >= 12 || (score60 >= 20 && score15 >= 15)
+        ? 'bull'
+        : 'neutral';
+  const biasLabel = bias === 'bear' ? '偏空' : bias === 'bull' ? '偏多' : '震荡';
+
+  const oversoldExtreme = (rsi60 !== null && rsi60 <= 30) || ema20DistAtr60 <= -2.2 || (rsi15 !== null && rsi15 <= 28 && ema20DistAtr15 <= -2.0);
+  const overboughtExtreme = (rsi60 !== null && rsi60 >= 70) || ema20DistAtr60 >= 2.2 || (rsi15 !== null && rsi15 >= 72 && ema20DistAtr15 >= 2.0);
+
+  // Collect downside support & upside resistance candidates from 60m + 15m + 1D
+  const downCandidates: CandidateLevel[] = [];
+  const upCandidates: CandidateLevel[] = [];
+
+  downCandidates.push(...extractAbcdCandidates(swings60, 'down', '60m', refPrice));
+  downCandidates.push(...extractAbcdCandidates(swings15, 'down', '15m', refPrice));
+  upCandidates.push(...extractAbcdCandidates(swings60, 'up', '60m', refPrice));
+  upCandidates.push(...extractAbcdCandidates(swings15, 'up', '15m', refPrice));
+
+  for (const s of swings60.slice(-14)) {
+    if (s.type === 'low' && s.price < refPrice) downCandidates.push({ price: s.price, source: '60m 前低', weight: 2.4 });
+    if (s.type === 'high' && s.price > refPrice) upCandidates.push({ price: s.price, source: '60m 前高', weight: 2.4 });
+  }
+  for (const s of swings15.slice(-14)) {
+    if (s.type === 'low' && s.price < refPrice) downCandidates.push({ price: s.price, source: '15m 前低', weight: 1.8 });
+    if (s.type === 'high' && s.price > refPrice) upCandidates.push({ price: s.price, source: '15m 前高', weight: 1.8 });
+  }
+  for (const s of swings1D.slice(-10)) {
+    if (s.type === 'low' && s.price < refPrice) downCandidates.push({ price: s.price, source: '1D 前低', weight: 2.6 });
+    if (s.type === 'high' && s.price > refPrice) upCandidates.push({ price: s.price, source: '1D 前高', weight: 2.6 });
+  }
+
+  // 1D major swing Fib retracements (latest completed impulse leg)
+  if (swings1D.length >= 2) {
+    const p2 = swings1D[swings1D.length - 1]!;
+    const p1 = swings1D[swings1D.length - 2]!;
+    const dHigh = Math.max(p1.price, p2.price);
+    const dLow = Math.min(p1.price, p2.price);
+    const dRng = dHigh - dLow;
+    if (dRng > tickSize * 10) {
+      for (const ratio of [0.382, 0.5, 0.618, 0.786]) {
+        const lvlDown = dHigh - dRng * ratio;
+        const lvlUp = dLow + dRng * ratio;
+        if (lvlDown < refPrice && lvlDown > 0) {
+          downCandidates.push({ price: lvlDown, source: `1D Fib${ratio}`, weight: ratio === 0.618 || ratio === 0.786 ? 2.4 : 1.6 });
+        }
+        if (lvlUp > refPrice) {
+          upCandidates.push({ price: lvlUp, source: `1D Fib${ratio}`, weight: ratio === 0.618 || ratio === 0.382 ? 2.0 : 1.5 });
+        }
+      }
+    }
+  }
+
+  const zoneTol = Math.max(atr60 * 0.55, refPrice * 0.011, tickSize * 4);
+  const downZones = clusterPriceZones(downCandidates, zoneTol, 'down', refPrice, 2);
+  const upZones = clusterPriceZones(upCandidates, zoneTol, 'up', refPrice, 2);
+
+  // Near-term rebound resistance zone for bear bias (PDL + 5m EMA20 + VWAP + 15m 0.382/0.5 rebound)
+  const reboundCandidates: CandidateLevel[] = [];
+  if (prevDayLow !== null && prevDayLow > refPrice) reboundCandidates.push({ price: prevDayLow, source: '昨低', weight: 2.2 });
+  if (ema20_5 !== null && ema20_5 > refPrice) reboundCandidates.push({ price: ema20_5, source: '5m EMA20', weight: 1.8 });
+  if (vwap5 !== null && vwap5 > refPrice) reboundCandidates.push({ price: vwap5, source: 'VWAP', weight: 2.4 });
+  if (swings15.length >= 2) {
+    const lastHigh15 = [...swings15].reverse().find((s) => s.type === 'high');
+    if (lastHigh15 && lastHigh15.price > refPrice) {
+      const leg15 = lastHigh15.price - Math.min(refPrice, intradayLow);
+      const r382 = Math.min(refPrice, intradayLow) + leg15 * 0.382;
+      const r500 = Math.min(refPrice, intradayLow) + leg15 * 0.5;
+      if (r382 > refPrice) reboundCandidates.push({ price: r382, source: '15m 0.382', weight: 1.9 });
+      if (r500 > refPrice) reboundCandidates.push({ price: r500, source: '15m 0.5', weight: 1.6 });
+    }
+  }
+  const nearSellZones = clusterPriceZones(reboundCandidates, Math.max(atr5 * 1.4, refPrice * 0.009, tickSize * 3), 'up', refPrice, 1);
+
+  // Near-term pullback buy zone for bull bias (PDH + 5m EMA20 + VWAP + 15m 0.382 pullback)
+  const pullbackCandidates: CandidateLevel[] = [];
+  if (prevDayHigh !== null && prevDayHigh < refPrice) pullbackCandidates.push({ price: prevDayHigh, source: '昨高', weight: 2.2 });
+  if (ema20_5 !== null && ema20_5 < refPrice) pullbackCandidates.push({ price: ema20_5, source: '5m EMA20', weight: 1.8 });
+  if (vwap5 !== null && vwap5 < refPrice) pullbackCandidates.push({ price: vwap5, source: 'VWAP', weight: 2.4 });
+  if (swings15.length >= 2) {
+    const lastLow15 = [...swings15].reverse().find((s) => s.type === 'low');
+    if (lastLow15 && lastLow15.price < refPrice) {
+      const leg15 = Math.max(refPrice, intradayHigh) - lastLow15.price;
+      const p382 = Math.max(refPrice, intradayHigh) - leg15 * 0.382;
+      if (p382 < refPrice) pullbackCandidates.push({ price: p382, source: '15m 0.382', weight: 1.9 });
+    }
+  }
+  const nearBuyZones = clusterPriceZones(pullbackCandidates, Math.max(atr5 * 1.4, refPrice * 0.009, tickSize * 3), 'down', refPrice, 1);
+
+  // Key execution triggers on 5m
+  const keyLow = Math.min(intradayLow, rangeLow20);
+  const keyHigh = Math.max(intradayHigh, rangeHigh20);
+  const lastCompleted5 = c5.length >= 2 ? c5[c5.length - 1]! : latestBar;
+  const brokeLow5 = lastCompleted5 !== undefined && lastCompleted5.close < keyLow;
+  const brokeHigh5 = lastCompleted5 !== undefined && lastCompleted5.close > keyHigh;
+  const aboveVwap = vwap5 === null || refPrice >= vwap5;
+
+  // Build live signal chips
+  const signals: StrategySignalChip[] = [];
+  if (volumeSupported && volRatio5 !== null) {
+    signals.push({
+      label: '5m量能',
+      value: `${isVolumeExpanded ? '放量' : isVolumeShrunk ? '缩量' : '平量'} ${volRatio5.toFixed(2)}x`,
+      tone: isVolumeExpanded ? (bias === 'bear' ? 'bear' : 'bull') : 'neutral'
+    });
+  }
+  if (brokeHigh5 && aboveVwap) {
+    signals.push({
+      label: '5m站稳',
+      value: isVolumeExpanded ? `放量站稳 ${fmt(keyHigh)}` : `站上 ${fmt(keyHigh)}`,
+      tone: 'bull'
+    });
+  } else if (brokeLow5) {
+    signals.push({
+      label: '5m破位',
+      value: isVolumeExpanded ? `放量破 ${fmt(keyLow)}` : `跌破 ${fmt(keyLow)}`,
+      tone: 'bear'
+    });
+  } else if (bias === 'bear' && refPrice - keyLow <= atr5 * 0.8) {
+    signals.push({ label: '5m状态', value: `测试低点 ${fmt(keyLow)}`, tone: 'warn' });
+  } else if (vwap5 !== null) {
+    signals.push({
+      label: '5m位置',
+      value: refPrice >= vwap5 ? `VWAP ${fmt(vwap5)} 上方` : `承压 VWAP ${fmt(vwap5)}`,
+      tone: refPrice >= vwap5 ? 'bull' : 'bear'
+    });
+  }
+  signals.push({
+    label: '15m拐点',
+    value: pivot15mState === 'stop-fall' ? '现止跌信号' : pivot15mState === 'stall-top' ? '现滞涨信号' : (bias === 'bear' ? '未现止跌' : '结构延续'),
+    tone: pivot15mState === 'stop-fall' ? 'bull' : pivot15mState === 'stall-top' ? 'bear' : 'neutral'
+  });
+  if (oversoldExtreme) {
+    signals.push({
+      label: '60m偏离',
+      value: `超卖 ${ema20DistAtr60.toFixed(1)}ATR`,
+      tone: 'warn'
+    });
+  } else if (overboughtExtreme) {
+    signals.push({
+      label: '60m偏离',
+      value: `超买 +${ema20DistAtr60.toFixed(1)}ATR`,
+      tone: 'warn'
+    });
+  }
+
+  // Assemble action guidance & zones by regime
+  let sellZone: StrategyPriceZone | null = null;
+  let buyZone1: StrategyPriceZone | null = null;
+  let buyZone2: StrategyPriceZone | null = null;
+  let confirmAddPrice: number | null = null;
+  let confirmAddCondition = '';
+  let riskCutPrice: number | null = null;
+  let riskCutCondition = '';
+  let invalidationPrice: number | null = null;
+  let invalidationCondition = '';
+  let actionBadge = '区间观望';
+  let actionTone: StrategySignalTone = 'neutral';
+  const rules: string[] = [];
+
+  if (bias === 'bear') {
+    sellZone = nearSellZones[0] ? { ...nearSellZones[0], label: '反抽减仓/做T区' } : (upZones[0] ? { ...upZones[0], label: '反弹阻力减仓区' } : null);
+    buyZone1 = downZones[0] ?? null;
+    buyZone2 = downZones[1] ?? null;
+    riskCutPrice = keyLow;
+    riskCutCondition = `${volumeSupported ? '放量' : ''}跌破 ${fmt(keyLow)} 且 5m 收盘不收回 → 先减仓控险`;
+    confirmAddPrice = rangeHigh20;
+    confirmAddCondition = vwap5 !== null
+      ? `${volumeSupported ? '放量' : ''}站稳 ${fmt(rangeHigh20)} 且守住 VWAP ${fmt(vwap5)} → 日内转强加仓`
+      : `${volumeSupported ? '放量' : ''}站稳 ${fmt(rangeHigh20)} → 日内转强加仓`;
+    invalidationPrice = prevDayHigh ?? (upZones[0]?.high ?? rangeHigh20 + atr5);
+    invalidationCondition = `收盘站回 ${fmt(invalidationPrice)} 上方解除偏空`;
+
+    const inSupport1 = buyZone1 !== null && refPrice <= buyZone1.high + atr5 * 0.4 && refPrice >= buyZone1.low - atr5 * 0.4;
+    if (brokeLow5) {
+      actionBadge = isVolumeExpanded ? '放量破位 · 控险减仓' : '破位未收回 · 先减仓';
+      actionTone = 'bear';
+    } else if (inSupport1 && pivot15mState === 'stop-fall') {
+      actionBadge = '支撑区15m止跌 · 分批接回';
+      actionTone = 'bull';
+    } else if (oversoldExtreme) {
+      actionBadge = '超卖慎追空 · 反抽阻力减仓做T';
+      actionTone = 'warn';
+    } else {
+      actionBadge = '偏空承压 · 禁盲目抄底';
+      actionTone = 'bear';
+    }
+
+    rules.push(pivot15mState === 'stop-fall'
+      ? `15m 已出现止跌信号，仍需 5m 守住 ${fmt(keyLow)} 才可轻仓试接，禁止重仓梭哈。`
+      : '禁止现价重仓抄底，右侧 15m 止跌未确认前加仓只会放大回撤。');
+    rules.push(
+      `${riskCutCondition}`
+      + (buyZone1 ? `；下方第一接回区 ${fmtZone(buyZone1)}` : '')
+      + (buyZone2 ? `，第二接回区 ${fmtZone(buyZone2)}` : '')
+      + '，等 15m 止跌信号接回降本。'
+    );
+    if (sellZone) {
+      rules.push(`若守住 ${fmt(keyLow)} 触发反抽，在 ${fmtZone(sellZone)} 先减仓做 T；${confirmAddCondition}。`);
+    } else {
+      rules.push(`${confirmAddCondition}；${invalidationCondition}。`);
+    }
+  } else if (bias === 'bull') {
+    sellZone = upZones[0] ? { ...upZones[0], label: '目标减仓/止盈区' } : null;
+    buyZone1 = nearBuyZones[0] ? { ...nearBuyZones[0], label: '回踩低吸/加仓区' } : (downZones[0] ? { ...downZones[0], label: '支撑接回区' } : null);
+    buyZone2 = downZones[0] && nearBuyZones[0] && Math.abs(downZones[0].low - nearBuyZones[0].low) > zoneTol * 0.6
+      ? { ...downZones[0], label: '深回踩支撑区' }
+      : (downZones[1] ?? null);
+    confirmAddPrice = keyHigh;
+    confirmAddCondition = vwap5 !== null
+      ? `${volumeSupported ? '放量' : ''}站稳 ${fmt(keyHigh)} 且守住 VWAP ${fmt(vwap5)} → 右侧顺势加仓`
+      : `${volumeSupported ? '放量' : ''}站稳 ${fmt(keyHigh)} → 右侧顺势加仓`;
+    riskCutPrice = buyZone1 ? buyZone1.low : rangeLow20;
+    riskCutCondition = `${volumeSupported ? '放量' : ''}跌破 ${fmt(riskCutPrice)} 且 5m 不收回 → 减仓控险`;
+    invalidationPrice = prevDayLow ?? (downZones[0]?.low ?? rangeLow20 - atr5);
+    invalidationCondition = `收盘跌破 ${fmt(invalidationPrice)} 解除偏多`;
+
+    if (brokeHigh5 && isVolumeExpanded && aboveVwap) {
+      actionBadge = '放量站稳 · 右侧加仓';
+      actionTone = 'bull';
+    } else if (overboughtExtreme) {
+      actionBadge = '超买慎追高 · 阻力区高抛减仓';
+      actionTone = 'warn';
+    } else if (buyZone1 && refPrice <= buyZone1.high + atr5 * 0.4 && pivot15mState === 'stop-fall') {
+      actionBadge = '回踩企稳 · 低吸接回';
+      actionTone = 'bull';
+    } else {
+      actionBadge = '偏多结构 · 回踩低吸或放量加仓';
+      actionTone = 'bull';
+    }
+
+    rules.push(`${confirmAddCondition}${sellZone ? `，上方目标减仓区 ${fmtZone(sellZone)}` : ''}。`);
+    if (buyZone1) {
+      rules.push(`不追高，回踩 ${fmtZone(buyZone1)} 出现 15m 企稳信号时低吸接回。`);
+    }
+    rules.push(`${riskCutCondition}；${invalidationCondition}。`);
+  } else {
+    sellZone = upZones[0] ? { ...upZones[0], label: '上沿高抛减仓区' } : (nearSellZones[0] ?? null);
+    buyZone1 = downZones[0] ? { ...downZones[0], label: '下沿低吸接回区' } : (nearBuyZones[0] ?? null);
+    buyZone2 = downZones[1] ?? null;
+    confirmAddPrice = keyHigh;
+    confirmAddCondition = `${volumeSupported ? '放量' : ''}站稳 ${fmt(keyHigh)} → 向上突破加仓`;
+    riskCutPrice = keyLow;
+    riskCutCondition = `${volumeSupported ? '放量' : ''}跌破 ${fmt(keyLow)} 且 5m 不收回 → 向下破位减仓`;
+    invalidationPrice = refPrice >= (keyHigh + keyLow) / 2 ? keyHigh + atr5 * 0.5 : keyLow - atr5 * 0.5;
+    invalidationCondition = `突破区间边界后按 60m 趋势切换策略`;
+    actionBadge = '震荡区间 · 高抛低吸';
+    actionTone = 'neutral';
+
+    rules.push(
+      `多周期无单边共振，按区间操作`
+      + (sellZone ? `：靠近 ${fmtZone(sellZone)} 高抛减仓` : '')
+      + (buyZone1 ? `，回落 ${fmtZone(buyZone1)} 等 15m 止跌低吸` : '')
+      + '。'
+    );
+    rules.push(`${confirmAddCondition}；${riskCutCondition}。`);
+  }
+
+  // Primary chart overlay targets derived from 60m + 15m + 1D zones
+  let target1: number | null = null;
+  let target2: number | null = null;
+  let t1Confluent = false;
+  let t2Confluent = false;
+  if (bias === 'bear') {
+    target1 = buyZone1 ? (buyZone1.low + buyZone1.high) / 2 : null;
+    target2 = buyZone2 ? (buyZone2.low + buyZone2.high) / 2 : null;
+    t1Confluent = (buyZone1?.sources.length ?? 0) >= 2;
+    t2Confluent = (buyZone2?.sources.length ?? 0) >= 2;
+  } else if (bias === 'bull') {
+    target1 = upZones[0] ? (upZones[0].low + upZones[0].high) / 2 : null;
+    target2 = upZones[1] ? (upZones[1].low + upZones[1].high) / 2 : null;
+    t1Confluent = (upZones[0]?.sources.length ?? 0) >= 2;
+    t2Confluent = (upZones[1]?.sources.length ?? 0) >= 2;
+  } else {
+    target1 = vwap5 ?? (keyHigh + keyLow) / 2;
+    target2 = refPrice >= target1 ? keyLow : keyHigh;
+  }
+
+  return {
+    ready: true,
+    framesUsed,
+    missingFrames,
+    bias,
+    biasLabel,
+    actionBadge,
+    actionTone,
+    signals,
+    sellZone,
+    buyZone1,
+    buyZone2,
+    confirmAddPrice,
+    confirmAddCondition,
+    riskCutPrice,
+    riskCutCondition,
+    invalidationPrice,
+    invalidationCondition,
+    rules,
+    target1,
+    target2,
+    t1Confluent,
+    t2Confluent
+  };
+}
+
+/**
+ * 5-step structured target price planner (strictly uses completed candles passed in):
+ * 1) Lock benchmark bar & mode (trend / reversal / range)
+ * 2) Compute invalidation outside structural extreme by ATR buffer -> unit risk R
+ * 3) Compute theoretical targets (MM / Fib 1.272 / reversal neckline height / range mid & edge)
+ * 4) Clamp TP1 ahead of the first strong HTF obstacle & flag confluence within 0.3 ATR
+ * 5) Compute RR ratios, flag RR < 1.0, and emit right-edge labeled overlay lines
+ */
+export function buildTargetPriceOverlays(
+  candles: Candle[],
+  dailyCandles: Candle[],
+  optionsOrBias: TargetPriceOptions | number = 0,
+  legacyKeyPrefix = 'target-price'
+): TargetPricePlan {
+  const opts: TargetPriceOptions =
+    typeof optionsOrBias === 'number'
+      ? { directionBias: optionsOrBias, keyPrefix: legacyKeyPrefix }
+      : optionsOrBias;
+  const directionBias = opts.directionBias ?? 0;
+  const htfBias = opts.htfBias ?? directionBias;
+  const keyPrefix = opts.keyPrefix ?? 'target-price';
+  const pivotWidth = opts.pivotWidth ?? 2;
+
+  const emptyPlan = (): TargetPricePlan => ({
+    mode: 'range',
+    modeLabel: '区间',
+    target1: null,
+    target2: null,
+    invalidation: null,
+    risk: null,
+    rr1: null,
+    rr2: null,
+    lowRrWarning: false,
+    t1Confluent: false,
+    t2Confluent: false,
+    t1Source: '',
+    t2Source: '',
+    atr: 0,
+    anchorBarTimeKey: 0,
+    anchorBarDate: 0,
+    anchorBarClose: 0,
+    lines: []
+  });
+
+  if (candles.length < 12) return emptyPlan();
+
+  const window = candles.slice(-160);
+  const latest = window[window.length - 1]!;
+  const latestDate = latest.date;
+  const entry = latest.close;
+  const tickSize = inferTickSize(window);
+  const atr = computeLatestAtr(window, 14, tickSize);
+  const safeAtr = Math.max(atr, tickSize * 2);
+
+  // Prior 20-bar range (excluding latest bar)
+  const rangeStart = Math.max(0, window.length - 21);
+  const priorSlice = window.slice(rangeStart, window.length - 1);
+  let rangeHigh20 = -Infinity;
+  let rangeLow20 = Infinity;
+  for (const bar of priorSlice) {
+    if (bar.high > rangeHigh20) rangeHigh20 = bar.high;
+    if (bar.low < rangeLow20) rangeLow20 = bar.low;
+  }
+
+  // Build HTF obstacle pool: PDH/PDL + completed daily ZigZag swings + VWAP + caller-supplied obstacles
+  const obstacles: number[] = [];
+  if (opts.vwap !== null && opts.vwap !== undefined && Number.isFinite(opts.vwap) && opts.vwap > 0) {
+    obstacles.push(opts.vwap);
+  }
+  if (opts.htfObstacles?.length) {
+    for (const val of opts.htfObstacles) {
+      if (Number.isFinite(val) && val > 0) obstacles.push(val);
+    }
+  }
+  let prevHigh: number | null = null;
+  let prevLow: number | null = null;
+  for (let i = dailyCandles.length - 1; i >= 0; i -= 1) {
+    const d = dailyCandles[i]!;
+    if (latestDate > 0 && d.date >= latestDate) continue;
+    prevHigh = d.high;
+    prevLow = d.low;
+    break;
+  }
+  if (prevHigh !== null) obstacles.push(prevHigh);
+  if (prevLow !== null) obstacles.push(prevLow);
+  if (dailyCandles.length >= 20) {
+    const dailyCompleted = latestDate > 0 ? dailyCandles.filter((d) => d.date < latestDate) : dailyCandles.slice(0, -1);
+    if (dailyCompleted.length >= 16) {
+      const dSwings = extractZigZagSwings(dailyCompleted.slice(-120), 1.8, 2, tickSize);
+      for (const s of dSwings.slice(-8)) {
+        if (s.price > 0) obstacles.push(s.price);
+      }
+    }
+  }
+
+  // Step 1: Check confirmed classical reversal patterns first
+  const classical = classicalPatternSignals(window, pivotWidth, safeAtr, tickSize);
+  let confirmedReversal: { direction: 'up' | 'down'; neckline: number; height: number; extreme: number; label: string } | null = null;
+  for (const neck of classical.necklines) {
+    const isConfirmed = !neck.label.startsWith('潜在');
+    if (!isConfirmed) continue;
+    const isDown = neck.kind === 'double-top' || neck.kind === 'hs-top';
+    const isUp = neck.kind === 'double-bottom' || neck.kind === 'hs-bottom';
+    const related = classical.events.find((e) => e.direction === (isDown ? 'down' : 'up') && !e.label.startsWith('潜在'));
+    if (!related) continue;
+    const patSlice = window.slice(Math.max(0, neck.startIndex - 20), Math.min(window.length, related.index + 1));
+    if (!patSlice.length) continue;
+    if (isDown) {
+      const peak = Math.max(...patSlice.map((c) => c.high));
+      const h = peak - neck.endValue;
+      if (h > safeAtr * 1.2) {
+        confirmedReversal = { direction: 'down', neckline: neck.endValue, height: h, extreme: peak, label: '反转空' };
+        break;
+      }
+    } else if (isUp) {
+      const trough = Math.min(...patSlice.map((c) => c.low));
+      const h = neck.endValue - trough;
+      if (h > safeAtr * 1.2) {
+        confirmedReversal = { direction: 'up', neckline: neck.endValue, height: h, extreme: trough, label: '反转多' };
+        break;
+      }
+    }
+  }
+
+  // Extract ATR-ZigZag confirmed swings on current timeframe
+  const swings = alternatingPivots(extractZigZagSwings(window, 1.5, 2, tickSize));
+  const alignedBull = htfBias >= 8 && directionBias >= 8;
+  const alignedBear = htfBias <= -8 && directionBias <= -8;
+  const brokeUp = Number.isFinite(rangeHigh20) && entry > rangeHigh20;
+  const brokeDown = Number.isFinite(rangeLow20) && entry < rangeLow20;
+
+  let mode: TargetPriceMode = 'range';
+  let modeLabel = '区间';
+  if (confirmedReversal) {
+    mode = confirmedReversal.direction === 'down' ? 'reversal-bear' : 'reversal-bull';
+    modeLabel = confirmedReversal.label;
+  } else if ((alignedBear || brokeDown) && !(alignedBull && !brokeDown)) {
+    mode = 'trend-bear';
+    modeLabel = '趋势空';
+  } else if ((alignedBull || brokeUp) && !(alignedBear && !brokeUp)) {
+    mode = 'trend-bull';
+    modeLabel = '趋势多';
+  }
+
+  const validPrice = (value: number | null): value is number =>
+    value !== null && Number.isFinite(value) && value > 0 && value < entry * 3;
+  const hasConfluence = (price: number | null): boolean => {
+    if (price === null) return false;
+    return obstacles.some((obs) => Math.abs(obs - price) <= safeAtr * 0.3);
+  };
+  const firstObstacleBetween = (from: number, to: number, direction: 'up' | 'down'): number | null => {
+    const candidates = obstacles.filter((obs) =>
+      direction === 'up' ? obs > from + safeAtr * 0.2 && obs < to : obs < from - safeAtr * 0.2 && obs > to
+    );
+    if (!candidates.length) return null;
+    return direction === 'up' ? Math.min(...candidates) : Math.max(...candidates);
+  };
+
+  let invalidation: number | null = null;
+  let target1: number | null = null;
+  let target2: number | null = null;
+  let t1Source = '';
+  let t2Source = '';
+
+  if (mode === 'reversal-bear' && confirmedReversal) {
+    invalidation = confirmedReversal.extreme + safeAtr * 0.15;
+    const patTarget = confirmedReversal.neckline - confirmedReversal.height;
+    const obs = firstObstacleBetween(entry, patTarget, 'down');
+    target1 = obs !== null ? obs + safeAtr * 0.1 : patTarget;
+    t1Source = obs !== null ? '障碍位' : '颈线等幅';
+    target2 = patTarget;
+    t2Source = '颈线等幅';
+  } else if (mode === 'reversal-bull' && confirmedReversal) {
+    invalidation = confirmedReversal.extreme - safeAtr * 0.15;
+    const patTarget = confirmedReversal.neckline + confirmedReversal.height;
+    const obs = firstObstacleBetween(entry, patTarget, 'up');
+    target1 = obs !== null ? obs - safeAtr * 0.1 : patTarget;
+    t1Source = obs !== null ? '障碍位' : '颈线等幅';
+    target2 = patTarget;
+    t2Source = '颈线等幅';
+  } else if (mode === 'trend-bear') {
+    const lastHigh = [...swings].reverse().find((s) => s.type === 'high');
+    const priorLow = [...swings].reverse().find((s) => s.type === 'low' && (!lastHigh || s.index < lastHigh.index));
+    const impulseHeight = lastHigh && priorLow && lastHigh.price > priorLow.price
+      ? lastHigh.price - priorLow.price
+      : Math.max(rangeHigh20 - rangeLow20, safeAtr * 2);
+    const pullbackHigh = lastHigh ? lastHigh.price : rangeHigh20;
+    invalidation = pullbackHigh + safeAtr * 0.15;
+    const mmTarget = (priorLow ? priorLow.price : rangeLow20) - impulseHeight;
+    const fib1272 = pullbackHigh - impulseHeight * 1.272;
+    const rawT2 = Math.min(mmTarget, fib1272);
+    const obs = firstObstacleBetween(entry, rawT2, 'down');
+    const riskUnit = Math.max(Math.abs(invalidation - entry), safeAtr);
+    target1 = obs !== null ? obs + safeAtr * 0.1 : Math.max(entry - riskUnit * 1.2, mmTarget);
+    t1Source = obs !== null ? '障碍前' : '1.2R/MM';
+    target2 = rawT2;
+    t2Source = mmTarget <= fib1272 ? 'MM等幅' : 'Fib1.272';
+  } else if (mode === 'trend-bull') {
+    const lastLow = [...swings].reverse().find((s) => s.type === 'low');
+    const priorHigh = [...swings].reverse().find((s) => s.type === 'high' && (!lastLow || s.index < lastLow.index));
+    const impulseHeight = lastLow && priorHigh && priorHigh.price > lastLow.price
+      ? priorHigh.price - lastLow.price
+      : Math.max(rangeHigh20 - rangeLow20, safeAtr * 2);
+    const pullbackLow = lastLow ? lastLow.price : rangeLow20;
+    invalidation = pullbackLow - safeAtr * 0.15;
+    const mmTarget = (priorHigh ? priorHigh.price : rangeHigh20) + impulseHeight;
+    const fib1272 = pullbackLow + impulseHeight * 1.272;
+    const rawT2 = Math.max(mmTarget, fib1272);
+    const obs = firstObstacleBetween(entry, rawT2, 'up');
+    const riskUnit = Math.max(Math.abs(entry - invalidation), safeAtr);
+    target1 = obs !== null ? obs - safeAtr * 0.1 : Math.min(entry + riskUnit * 1.2, mmTarget);
+    t1Source = obs !== null ? '障碍前' : '1.2R/MM';
+    target2 = rawT2;
+    t2Source = mmTarget >= fib1272 ? 'MM等幅' : 'Fib1.272';
+  } else {
+    const mid = (rangeHigh20 + rangeLow20) / 2;
+    target1 = opts.vwap && opts.vwap >= rangeLow20 && opts.vwap <= rangeHigh20 ? opts.vwap : mid;
+    t1Source = target1 === mid ? '区间中轴' : 'VWAP';
+    target2 = entry >= mid ? rangeLow20 : rangeHigh20;
+    t2Source = entry >= mid ? '区间下沿' : '区间上沿';
+    invalidation = entry >= mid ? rangeHigh20 + safeAtr * 0.2 : rangeLow20 - safeAtr * 0.2;
+  }
+
+  // Ensure valid positive prices and avoid inverted targets
+  const sp = opts.strategyPlan;
+  let t1Confluent = false;
+  let t2Confluent = false;
+  if (sp?.ready && sp.target1 !== null) {
+    mode = sp.bias === 'bear' ? 'trend-bear' : sp.bias === 'bull' ? 'trend-bull' : 'range';
+    modeLabel = sp.bias === 'bear' ? '策略空·60m' : sp.bias === 'bull' ? '策略多·60m' : '策略区间';
+    target1 = sp.target1;
+    target2 = sp.target2;
+    invalidation = sp.invalidationPrice;
+    t1Confluent = sp.t1Confluent;
+    t2Confluent = sp.t2Confluent;
+    t1Source = sp.bias === 'bear' ? (sp.buyZone1?.sources.join('+') ?? '60m/15m') : (sp.sellZone?.sources.join('+') ?? '60m/15m');
+    t2Source = sp.bias === 'bear' ? (sp.buyZone2?.sources.join('+') ?? '15m/1D') : '60m/1D';
+  }
+
+  if (!validPrice(target1)) target1 = null;
+  if (!validPrice(target2)) target2 = null;
+  if (!validPrice(invalidation)) invalidation = null;
+
+  const risk = invalidation !== null ? Math.abs(entry - invalidation) : null;
+  const rr1 = risk && risk > 0 && target1 !== null ? Math.abs(target1 - entry) / risk : null;
+  const rr2 = risk && risk > 0 && target2 !== null ? Math.abs(target2 - entry) / risk : null;
+  const lowRrWarning = mode !== 'range' && rr1 !== null && rr1 < 1.0;
+  if (!sp?.ready) {
+    t1Confluent = hasConfluence(target1);
+    t2Confluent = hasConfluence(target2);
+  }
+
+  const anchorCandle = window[Math.max(0, window.length - 20)]!;
+  const lines: ChartOverlayLine[] = [];
+  const pushTargetLine = (
+    id: string,
+    label: string,
+    price: number | null,
+    color: string,
+    style: 'dashed' | 'dotted'
+  ) => {
+    if (!validPrice(price)) return;
+    const line = makeLine(
+      `${keyPrefix}-${id}`,
+      label,
+      color,
+      [point(anchorCandle, price), point(latest, price)],
+      style,
+      1
+    );
+    if (line) lines.push(line);
+  };
+
+  if (mode === 'trend-bear' || mode === 'reversal-bear') {
+    pushTargetLine('t1', `接回1${t1Confluent ? '★' : ''}`, target1, '#22c55e', 'dashed');
+    pushTargetLine('t2', `接回2${t2Confluent ? '★' : ''}`, target2, '#10b981', 'dotted');
+    if (sp?.ready && sp.sellZone) {
+      pushTargetLine('t0-sell', '减仓做T', (sp.sellZone.low + sp.sellZone.high) / 2, '#f59e0b', 'dotted');
+    }
+    pushTargetLine('inv', '失效位', invalidation, '#f97316', 'dashed');
+  } else if (mode === 'trend-bull' || mode === 'reversal-bull') {
+    pushTargetLine('t1', `止盈1${t1Confluent ? '★' : ''}`, target1, '#f43f5e', 'dashed');
+    pushTargetLine('t2', `止盈2${t2Confluent ? '★' : ''}`, target2, '#fb7185', 'dotted');
+    if (sp?.ready && sp.buyZone1) {
+      pushTargetLine('t0-buy', '回踩低吸', (sp.buyZone1.low + sp.buyZone1.high) / 2, '#22c55e', 'dotted');
+    }
+    pushTargetLine('inv', '失效位', invalidation, '#38bdf8', 'dashed');
+  } else {
+    pushTargetLine('range-box-upper', '', rangeHigh20, '#94a3b8', 'dotted');
+    pushTargetLine('range-box-lower', '', rangeLow20, '#94a3b8', 'dotted');
+    pushTargetLine('mid', t1Source || '中轴', target1, '#94a3b8', 'dotted');
+    pushTargetLine('edge', t2Source || '边界', target2, '#34d399', 'dotted');
+    pushTargetLine('inv', '失效位', invalidation, '#f97316', 'dashed');
+  }
+
+  return {
+    mode,
+    modeLabel,
+    target1,
+    target2,
+    invalidation,
+    risk,
+    rr1: rr1 !== null ? round2(rr1) : null,
+    rr2: rr2 !== null ? round2(rr2) : null,
+    lowRrWarning,
+    t1Confluent,
+    t2Confluent,
+    t1Source,
+    t2Source,
+    atr: safeAtr,
+    anchorBarTimeKey: latest.time_key,
+    anchorBarDate: latest.date,
+    anchorBarClose: latest.close,
+    lines
+  };
+}
+
+export function evaluateTargetPriceStatus(
+  plan: TargetPricePlan,
+  currentCandles: Candle[]
+): TargetPriceStatus {
+  if (!plan.anchorBarTimeKey || !currentCandles.length) return 'active';
+  const afterBars = currentCandles.filter((c) => c.time_key > plan.anchorBarTimeKey);
+  if (!afterBars.length) return 'active';
+  const isBear = plan.mode === 'trend-bear' || plan.mode === 'reversal-bear';
+  const isBull = plan.mode === 'trend-bull' || plan.mode === 'reversal-bull';
+  let reachedT1 = false;
+  for (const bar of afterBars) {
+    if (isBear) {
+      if (plan.invalidation !== null && bar.close > plan.invalidation) return 'invalidated';
+      if (plan.target2 !== null && bar.low <= plan.target2) return 'reached-t2';
+      if (plan.target1 !== null && bar.low <= plan.target1) reachedT1 = true;
+    } else if (isBull) {
+      if (plan.invalidation !== null && bar.close < plan.invalidation) return 'invalidated';
+      if (plan.target2 !== null && bar.high >= plan.target2) return 'reached-t2';
+      if (plan.target1 !== null && bar.high >= plan.target1) reachedT1 = true;
+    } else if (plan.invalidation !== null) {
+      if (
+        (plan.target2 !== null && plan.target2 < plan.anchorBarClose && bar.close > plan.invalidation)
+        || (plan.target2 !== null && plan.target2 > plan.anchorBarClose && bar.close < plan.invalidation)
+      ) {
+        return 'invalidated';
+      }
+    }
+  }
+  return reachedT1 ? 'reached-t1' : 'active';
 }
 
 function formatDateLabel(date: number): string {

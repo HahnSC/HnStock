@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_NAME="HnStockView"
+APP_NAME="HnStock"
 TARGET="/Applications/${APP_NAME}.app"
 BUILD_FIRST=0
 LAUNCH=1
@@ -38,7 +38,7 @@ usage() {
   cat <<USAGE
 用法：bash scripts/install-macos.sh [选项]
 
-默认行为：寻找最新的 HnStockView DMG，覆盖安装到 /Applications 并启动。
+默认行为：寻找最新的 HnStock DMG，覆盖安装到 /Applications 并启动。
 
 选项：
   --build       先执行 npm run build:tauri，再安装新 DMG

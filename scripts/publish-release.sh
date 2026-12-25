@@ -82,7 +82,7 @@ fi
 
 notes_file="$(mktemp)"
 cat >"$notes_file" <<EOF2
-HnStockView $tag 自动构建发布。
+HnStock $tag 自动构建发布。
 
 - 源代码提交：$commit_sha
 - 本文件由 $platform_label 构建流水线上传
@@ -100,7 +100,7 @@ if ! gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
   # 这里用占位展开兼容 GitHub runner 和本地脚本测试。
   if ! gh release create "$tag" \
     --repo "$repo" \
-    --title "HnStockView $tag" \
+    --title "HnStock $tag" \
     --notes-file "$notes_file" \
     ${prerelease_args[@]+"${prerelease_args[@]}"} >/dev/null 2>"$create_release_error"; then
     # 并发平台构建时，另一个任务可能已经创建 release。

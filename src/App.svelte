@@ -20,8 +20,10 @@
   } from './lib/orderflowIndicators';
   import {
     beginOauth,
+    checkAgyCli,
     clearAuth,
     getAuthStatus,
+    listAgyModels,
     loadCandleHistoryPage,
     loadCachedKlineCandles,
     loadKlineCandles,
@@ -33,29 +35,48 @@
     loadOrderBook as fetchOrderBook,
     loadSymbolAnalysis,
     normalizeSecuritySymbol,
+    setActiveSymbol,
+    setActiveContext,
+    loadTradeMarks,
+    addTradeMark,
+    deleteTradeMark,
+    clearTradeMarks,
     onRealtimeEvent,
     realtimeStatus,
+    runAgyAnalysis,
     setManualToken,
     startRealtime,
-    stopRealtime
+    stopRealtime,
+    type AgyCliStatus,
+    type AgyModelOption
   } from './lib/api';
+  import {
+    buildAgyOverlayLines,
+    buildGeminiAnalysisPrompt,
+    parseAgyStrategyPlan,
+    type AgyStructuredPlan
+  } from './lib/geminiPrompt';
   import {
     anchorTimeframesForSelection,
     buildDailyOverlays,
     buildMonthlyOverlays,
+    buildMultiTimeframeActionPlan,
+    buildTargetPriceOverlays,
     completedPriceActionCandles,
     evaluateMultiTimeframePriceAction,
+    evaluateTargetPriceStatus,
     supportsIntradaySessionVwap,
     type AnchorTimeframeInput,
     type ChartOverlayBundle,
     type HigherTimeframeChannelInput,
+    type MultiTimeframeActionPlan,
     type MultiTimeframePaOptions
   } from './lib/chartAnalysis';
   import { createDemoAnalysis, createDemoFxAnalysis, createDemoFxTimeframeCandles, createDemoHistoryPage, createDemoMarketIndices, createDemoSectorDetail, createDemoSectorFlows, createDemoSectorFlowSeries, createDemoTimeframeCandles } from './lib/demo';
   import { formatAmount, formatDateNumber, formatFactorValue, formatPercent, formatPrice, formatTime, signedClass } from './lib/format';
   import { hasUsableVolume, isForexActiveAt, isForexSymbol, isForexWeekendClosedAt, nextForexCandleEnd, nextForexSessionOpen, periodCandleComplete, priceDigitsForSymbol, supportsCapitalFlow, supportsOrderBook, tradingDateKey } from './lib/market';
   import { isDailyPlusTimeframe, isSubminuteTimeframe, isTimeframe, minAutoRefreshMs, timeframeConfigs, timeframeGroups } from './lib/timeframes';
-  import type { AnalysisPayload, AuthStatus, Candle, IntradayAnalysis, MarketIndicesResponse, OrderBookLevel, OrderBookSnapshot, OrderflowSnapshot, PaAnchorMode, QuantFactor, RealtimeEvent, SectorDimension, SectorFlowDetail, SectorFlowItem, SectorFlowResponse, SectorFlowSeriesResponse, Timeframe } from './lib/types';
+  import type { AnalysisPayload, AuthStatus, Candle, ChartMarker, IntradayAnalysis, MarketIndicesResponse, OrderBookLevel, OrderBookSnapshot, OrderflowSnapshot, PaAnchorMode, QuantFactor, RealtimeEvent, SectorDimension, SectorFlowDetail, SectorFlowItem, SectorFlowResponse, SectorFlowSeriesResponse, Timeframe, TradeMark, TradeMarkSide } from './lib/types';
 
   const SYMBOL_STORAGE_KEY = 'hnstockview.symbol';
   const RECENT_SYMBOLS_STORAGE_KEY = 'hnstockview.recentSymbols';
@@ -118,6 +139,348 @@
     : DEFAULT_RIGHT_OVERLAY_MODE;
   const storedShowCvd = readStorage(SHOW_CVD_STORAGE_KEY);
   let showCvd = storedShowCvd === '' ? true : storedShowCvd === '1';
+  const SHOW_TARGET_PRICES_STORAGE_KEY = 'hnstockview.showTargetPrices';
+  const TARGET_PRICE_CACHE_STORAGE_KEY = 'hnstockview.targetPriceCache.v3';
+  const storedShowTargetPrices = readStorage(SHOW_TARGET_PRICES_STORAGE_KEY);
+  let showTargetPrices = storedShowTargetPrices === '' ? true : storedShowTargetPrices === '1';
+
+  interface CachedTargetPriceEntry {
+    computedAtMs: number;
+    plan: ReturnType<typeof buildTargetPriceOverlays>;
+  }
+
+  function loadTargetPriceCache(): Record<string, CachedTargetPriceEntry> {
+    try {
+      const raw = readStorage(TARGET_PRICE_CACHE_STORAGE_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw) as Record<string, CachedTargetPriceEntry>;
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  let targetPriceCache: Record<string, CachedTargetPriceEntry> = loadTargetPriceCache();
+
+  function saveTargetPriceCache(next: Record<string, CachedTargetPriceEntry>): void {
+    targetPriceCache = next;
+    try {
+      writeStorage(TARGET_PRICE_CACHE_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  function computeAndCacheTargetPrice(
+    cacheKey: string,
+    candles: Candle[],
+    dailyCandles: Candle[],
+    directionBias: number,
+    htfBias: number,
+    vwap: number | null,
+    keyPrefix: string,
+    strategyPlan: MultiTimeframeActionPlan | null = null
+  ): CachedTargetPriceEntry | null {
+    const completed = completedPriceActionCandles(candles, nowMs);
+    if (completed.length < 12) return null;
+    const plan = buildTargetPriceOverlays(completed, dailyCandles, {
+      directionBias,
+      htfBias,
+      vwap,
+      keyPrefix,
+      strategyPlan
+    });
+    const entry: CachedTargetPriceEntry = { computedAtMs: Date.now(), plan };
+    saveTargetPriceCache({ ...targetPriceCache, [cacheKey]: entry });
+    return entry;
+  }
+
+  function formatStrategyZone(low: number, high: number): string {
+    const tick = Math.pow(10, -Math.max(0, Math.min(8, priceDigits)));
+    if (Math.abs(high - low) <= tick * 0.5) return formatPrice(low, priceDigits);
+    return `${formatPrice(low, priceDigits)} ~ ${formatPrice(high, priceDigits)}`;
+  }
+
+  function targetStatusLabel(status: ReturnType<typeof evaluateTargetPriceStatus>): string {
+    if (status === 'invalidated') return '已失效';
+    if (status === 'reached-t2') return 'TP2达标';
+    if (status === 'reached-t1') return 'TP1达标';
+    return '有效';
+  }
+
+  function projectCachedTargetLines(
+    entry: CachedTargetPriceEntry | null | undefined,
+    candles: Candle[]
+  ) {
+    if (!entry || !entry.plan.lines.length || !candles.length) return [];
+    const latest = candles[candles.length - 1]!;
+    return entry.plan.lines.map((line) => {
+      if (line.points.length < 2) return line;
+      const start = line.points[0]!;
+      const end = line.points[1]!;
+      if (latest.time_key <= end.time_key) return line;
+      return {
+        ...line,
+        points: [start, { ...end, time_key: latest.time_key, date: latest.date }]
+      };
+    });
+  }
+
+  function refreshActiveTargetPrices(): void {
+    if (!analysis || activeTimeframeCandles.length < 12) return;
+    const cacheKey = `${analysis.symbol}:${selectedTimeframe}`;
+    computeAndCacheTargetPrice(
+      cacheKey,
+      activeTimeframeCandles,
+      completedDailyCandles(analysis),
+      timeframeAnalysis?.score ?? 0,
+      analysis.quant.direction_score,
+      timeframeAnalysis?.vwap ?? null,
+      `tp-${selectedTimeframe}`,
+      isDailyPlusTimeframe(selectedTimeframe) ? null : strategyActionPlan
+    );
+  }
+
+  const AGY_CLI_PATH_STORAGE_KEY = 'hnstockview.agyCliPath';
+  const AGY_MODEL_STORAGE_KEY = 'hnstockview.agyModel';
+  const AGY_CACHE_STORAGE_KEY = 'hnstockview.agyAnalysisCache.v1';
+  const ANALYSIS_PANEL_TAB_STORAGE_KEY = 'hnstockview.analysisPanelTab';
+
+  type AnalysisPanelTab = 'strategy' | 'metrics' | 'layers';
+  const storedPanelTab = readStorage(ANALYSIS_PANEL_TAB_STORAGE_KEY);
+  let analysisPanelTab: AnalysisPanelTab =
+    storedPanelTab === 'metrics' || storedPanelTab === 'layers' ? storedPanelTab : 'strategy';
+
+  function selectAnalysisPanelTab(tab: AnalysisPanelTab): void {
+    analysisPanelTab = tab;
+    writeStorage(ANALYSIS_PANEL_TAB_STORAGE_KEY, tab);
+  }
+
+  interface CachedAgyEntry {
+    symbol: string;
+    computedAtMs: number;
+    durationMs: number;
+    model: string | null;
+    cliPath: string;
+    timeframe?: Timeframe;
+    refPrice?: number | null;
+    output: string;
+    parsed?: AgyStructuredPlan | null;
+  }
+
+  function loadAgyCache(): Record<string, CachedAgyEntry> {
+    try {
+      const raw = readStorage(AGY_CACHE_STORAGE_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw) as Record<string, CachedAgyEntry>;
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  let agyCliPath = readStorage(AGY_CLI_PATH_STORAGE_KEY);
+  let agyModel = readStorage(AGY_MODEL_STORAGE_KEY);
+  let agyModels: AgyModelOption[] = [];
+  let agyModelsLoading = false;
+  let agyModelsError = '';
+  let agyCache: Record<string, CachedAgyEntry> = loadAgyCache();
+  let agyStatus: AgyCliStatus | null = null;
+  let agyRunning = false;
+  let agyStartedAtMs = 0;
+  let agyElapsedSecs = 0;
+  let agyElapsedTimer: number | undefined;
+  let agyError = '';
+  let showAgyModal = false;
+  let showAgyConfig = false;
+  let agyCopied = '';
+  let agyCopiedTimer: number | undefined;
+  let strategyCardView: 'enhanced' | 'builtin' = 'enhanced';
+
+  function formatAgyModelLabel(modelId: string, models: AgyModelOption[]): string {
+    const trimmed = modelId.trim();
+    if (!trimmed) return '默认模型';
+    const matched = models.find((m) => m.id === trimmed);
+    const raw = matched ? matched.label : trimmed;
+    return raw.replace(/^Gemini\s+/i, '').replace(/^Claude\s+/i, '');
+  }
+
+  $: agyButtonLabel = agyRunning
+    ? '分析中…'
+    : formatAgyModelLabel(agyModel, agyModels);
+
+  function saveAgySettings(): void {
+    writeStorage(AGY_CLI_PATH_STORAGE_KEY, agyCliPath.trim());
+    writeStorage(AGY_MODEL_STORAGE_KEY, agyModel.trim());
+  }
+
+  async function probeAgyCli(): Promise<AgyCliStatus> {
+    saveAgySettings();
+    const status = await checkAgyCli(agyCliPath);
+    agyStatus = status;
+    return status;
+  }
+
+  async function refreshAgyModels(): Promise<void> {
+    if (agyModelsLoading) return;
+    agyModelsLoading = true;
+    agyModelsError = '';
+    try {
+      const list = await listAgyModels(agyCliPath);
+      agyModels = list;
+    } catch (error) {
+      agyModelsError = error instanceof Error ? error.message : String(error);
+    } finally {
+      agyModelsLoading = false;
+    }
+  }
+
+  async function openAgyModal(): Promise<void> {
+    if (!analysis) return;
+    showAgyModal = true;
+    agyError = '';
+    const status = await probeAgyCli();
+    if (!status.available) {
+      agyError = status.error ?? '未检测到本地 agy CLI';
+      showAgyConfig = true;
+      return;
+    }
+    if (agyModels.length === 0) {
+      void refreshAgyModels();
+    }
+  }
+
+  function composeCurrentAgyPrompt(): string | null {
+    if (!analysis) return null;
+    const prevEntry = agyCache[analysis.symbol] ?? null;
+    const prevPlan = prevEntry
+      ? (prevEntry.parsed && Array.isArray(prevEntry.parsed.levels)
+        ? prevEntry.parsed
+        : parseAgyStrategyPlan(prevEntry.output))
+      : null;
+    return buildGeminiAnalysisPrompt({
+      symbol: analysis.symbol,
+      selectedTimeframe,
+      livePrice: liveQuotePrice ?? activeSessionStats?.close ?? activeTimeframeCandles.at(-1)?.close ?? null,
+      priceDigits,
+      analysis,
+      timeframeAnalysis,
+      sessionStats: activeSessionStats,
+      orderBook: liveOrderBook,
+      orderflow: liveOrderflow,
+      previousAgy: prevEntry && prevPlan
+        ? {
+            computedAtMs: prevEntry.computedAtMs,
+            timeframe: prevEntry.timeframe,
+            refPrice: prevEntry.refPrice,
+            plan: prevPlan
+          }
+        : null,
+      activeCandles: activeTimeframeCandles,
+      candles5m: completedPriceActionCandles(timeframeCandles['5m'] ?? [], nowMs),
+      candles15m: completedPriceActionCandles(timeframeCandles['15m'] ?? [], nowMs),
+      candles60m: completedPriceActionCandles(timeframeCandles['60m'] ?? [], nowMs),
+      dailyCandles: completedDailyCandles(analysis),
+      marketIndices,
+      industryFlows: sectorDimension === 'industry' ? sectorData : null,
+      conceptFlows: sectorDimension === 'concept' ? sectorData : null
+    });
+  }
+
+  async function runAgyEnhance(): Promise<void> {
+    if (!analysis || agyRunning) return;
+    agyError = '';
+    saveAgySettings();
+    analysisPanelTab = 'strategy';
+
+    const prompt = composeCurrentAgyPrompt();
+    if (!prompt) {
+      agyError = '当前标的缺少有效分析数据';
+      return;
+    }
+
+    const status = await probeAgyCli();
+    if (!status.available) {
+      agyError = status.error ?? '未检测到本地 agy CLI';
+      showAgyConfig = true;
+      showAgyModal = true;
+      return;
+    }
+
+    const runTimeframe = selectedTimeframe;
+    const runRefPrice = liveQuotePrice ?? activeSessionStats?.close ?? activeTimeframeCandles.at(-1)?.close ?? null;
+    agyRunning = true;
+    agyStartedAtMs = Date.now();
+    agyElapsedSecs = 0;
+    if (agyElapsedTimer !== undefined) window.clearInterval(agyElapsedTimer);
+    agyElapsedTimer = window.setInterval(() => {
+      agyElapsedSecs = Math.max(0, Math.floor((Date.now() - agyStartedAtMs) / 1000));
+    }, 1000);
+    try {
+      const result = await runAgyAnalysis(prompt, agyCliPath, agyModel);
+      if (result.ok && result.output.trim()) {
+        const parsed = parseAgyStrategyPlan(result.output);
+        const entry: CachedAgyEntry = {
+          symbol: analysis.symbol,
+          computedAtMs: Date.now(),
+          durationMs: result.duration_ms,
+          model: result.model,
+          cliPath: result.cli_path,
+          timeframe: runTimeframe,
+          refPrice: runRefPrice,
+          output: result.output,
+          parsed
+        };
+        const next = { ...agyCache, [analysis.symbol]: entry };
+        agyCache = next;
+        strategyCardView = 'enhanced';
+        showAgyModal = false;
+        try {
+          writeStorage(AGY_CACHE_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // Ignore storage quota errors
+        }
+      } else {
+        agyError = result.error ?? 'agy CLI 未返回有效结果';
+      }
+    } catch (error) {
+      agyError = error instanceof Error ? error.message : String(error);
+    } finally {
+      agyRunning = false;
+      if (agyElapsedTimer !== undefined) {
+        window.clearInterval(agyElapsedTimer);
+        agyElapsedTimer = undefined;
+      }
+    }
+  }
+
+  async function copyAgyText(kind: 'prompt' | 'result'): Promise<void> {
+    const text = kind === 'prompt'
+      ? (composeCurrentAgyPrompt() ?? '')
+      : (activeAgyEntry?.output ?? '');
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      agyCopied = kind;
+      if (agyCopiedTimer !== undefined) window.clearTimeout(agyCopiedTimer);
+      agyCopiedTimer = window.setTimeout(() => {
+        agyCopied = '';
+      }, 1800);
+    } catch {
+      agyError = '剪贴板写入失败';
+    }
+  }
+
+  $: activeAgyEntry = analysis ? agyCache[analysis.symbol] ?? null : null;
+  $: activeAgyPlan = activeAgyEntry
+    ? (activeAgyEntry.parsed && Array.isArray(activeAgyEntry.parsed.levels)
+      ? activeAgyEntry.parsed
+      : parseAgyStrategyPlan(activeAgyEntry.output))
+    : null;
+  $: activeAgyOverlayLines = showTargetPrices && strategyCardView === 'enhanced' && activeAgyPlan
+    ? buildAgyOverlayLines(activeAgyPlan, activeTimeframeCandles, `agy-${selectedTimeframe}`)
+    : [];
+
   let showSettingsMenu = false;
   let copiedSnippet: 'mcp' | 'skill' | '' = '';
   let copiedSnippetTimer: number | undefined;
@@ -179,6 +542,11 @@
   function toggleShowCvd(): void {
     showCvd = !showCvd;
     writeStorage(SHOW_CVD_STORAGE_KEY, showCvd ? '1' : '0');
+  }
+
+  function toggleShowTargetPrices(): void {
+    showTargetPrices = !showTargetPrices;
+    writeStorage(SHOW_TARGET_PRICES_STORAGE_KEY, showTargetPrices ? '1' : '0');
   }
 
   function handleWindowKeydown(event: KeyboardEvent): void {
@@ -293,8 +661,11 @@
   let timeframeAnalysis: IntradayAnalysis | null = null;
   let timeframeAnalysisPending = false;
   let timeframeOverlayPending = false;
+  let tradeMarks: TradeMark[] = [];
+  let tradeMarkMode: 'off' | TradeMarkSide = 'off';
+
   let timeframeChartOverlays: ChartOverlayBundle = { lines: [], markers: [] };
-  let higherTimeframeRefreshState: Partial<Record<'30m' | '60m' | '240m', { end: number; attemptedAt: number }>> = {};
+  let higherTimeframeRefreshState: Partial<Record<'15m' | '30m' | '60m' | '240m', { end: number; attemptedAt: number }>> = {};
   let lastAutoRefreshEnd = 0;
   let nowMs = Date.now();
   let clockTimer: number | undefined;
@@ -499,6 +870,225 @@
     lastAutoRefreshEnd = 0;
   }
 
+  async function refreshTradeMarks(targetSymbol: string) {
+    if (!targetSymbol || demoMode) {
+      tradeMarks = [];
+      return;
+    }
+    try {
+      tradeMarks = await loadTradeMarks(targetSymbol);
+    } catch {
+      tradeMarks = [];
+    }
+  }
+
+  function toggleTradeMarkMode(side: TradeMarkSide) {
+    tradeMarkMode = tradeMarkMode === side ? 'off' : side;
+  }
+
+  async function handleCandleMarkClick(payload: { candle: Candle; price: number }) {
+    if (tradeMarkMode === 'off' || !analysis) return;
+    const { candle, price } = payload;
+    const existing = tradeMarks.find(
+      (item) => item.side === tradeMarkMode && item.time_key === candle.time_key
+    );
+    if (demoMode) {
+      if (existing) {
+        tradeMarks = tradeMarks.filter((item) => item.id !== existing.id);
+      } else {
+        tradeMarks = [
+          ...tradeMarks,
+          {
+            id: Date.now() + Math.floor(Math.random() * 1000),
+            symbol: analysis.symbol,
+            side: tradeMarkMode,
+            time_key: candle.time_key,
+            date: candle.date,
+            price,
+            note: null,
+            created_at: Date.now()
+          }
+        ];
+      }
+      return;
+    }
+    try {
+      if (existing) {
+        await deleteTradeMark(existing.id);
+        tradeMarks = tradeMarks.filter((item) => item.id !== existing.id);
+      } else {
+        const created = await addTradeMark(
+          analysis.symbol,
+          tradeMarkMode,
+          candle.time_key,
+          candle.date,
+          price
+        );
+        tradeMarks = [...tradeMarks, created].sort((a, b) => a.time_key - b.time_key || a.id - b.id);
+      }
+    } catch (error) {
+      errorMessage = String(error);
+    }
+  }
+
+  async function handleClearTradeMarks() {
+    if (!analysis || !tradeMarks.length) return;
+    if (demoMode) {
+      tradeMarks = [];
+      return;
+    }
+    try {
+      await clearTradeMarks(analysis.symbol);
+      tradeMarks = [];
+    } catch (error) {
+      errorMessage = String(error);
+    }
+  }
+
+  function toTradeChartMarkers(
+    marks: TradeMark[],
+    targetCandles: Candle[],
+    intradayChart: boolean
+  ): ChartMarker[] {
+    if (!marks.length || !targetCandles.length) return [];
+    const byTime = new Map<number, Candle>();
+    const byDate = new Map<number, Candle>();
+    for (const c of targetCandles) {
+      byTime.set(c.time_key, c);
+      if (c.date > 0) byDate.set(c.date, c);
+    }
+    const result: ChartMarker[] = [];
+    for (const mark of marks) {
+      const matched = intradayChart
+        ? byTime.get(mark.time_key) ??
+          targetCandles.find((c) => c.date === mark.date && c.time_key >= mark.time_key)
+        : byDate.get(mark.date);
+      if (!matched) continue;
+      const isBuy = mark.side === 'buy';
+      result.push({
+        time_key: matched.time_key,
+        date: matched.date,
+        position: isBuy ? 'belowBar' : 'aboveBar',
+        shape: isBuy ? 'arrowUp' : 'arrowDown',
+        color: isBuy ? '#16a34a' : '#dc2626',
+        text: mark.note ? `${isBuy ? 'BUY' : 'SELL'} ${mark.note}` : isBuy ? 'BUY' : 'SELL',
+        size: 1.4
+      });
+    }
+    return result;
+  }
+
+  $: timeframeDisplayMarkers = [
+    ...timeframeChartOverlays.markers,
+    ...toTradeChartMarkers(tradeMarks, activeTimeframeCandles, activeTimeframeConfig.subdaily)
+  ];
+
+  let lastStrategyPlanKey = '';
+  let cachedStrategyPlan: ReturnType<typeof buildMultiTimeframeActionPlan> | null = null;
+
+  function computeMemoizedStrategyPlan(
+    sym: string,
+    c5: Candle[],
+    c15: Candle[],
+    c60: Candle[],
+    cD: Candle[],
+    active: Candle[],
+    digits: number,
+    volSupported: boolean,
+    dirScore: number
+  ) {
+    const key = `${sym}|${digits}|${volSupported ? 1 : 0}|${dirScore.toFixed(2)}|5:${candleFingerprint(c5)}|15:${candleFingerprint(c15)}|60:${candleFingerprint(c60)}|D:${candleFingerprint(cD)}`;
+    if (key === lastStrategyPlanKey && cachedStrategyPlan) return cachedStrategyPlan;
+    lastStrategyPlanKey = key;
+    const plan = buildMultiTimeframeActionPlan({
+      candles5m: c5,
+      candles15m: c15,
+      candles60m: c60,
+      dailyCandles: cD,
+      activeCandles: active,
+      livePrice: c5.at(-1)?.close ?? c15.at(-1)?.close ?? c60.at(-1)?.close ?? cD.at(-1)?.close ?? null,
+      symbol: sym,
+      priceDigits: digits,
+      volumeSupported: volSupported,
+      dailyDirectionScore: dirScore
+    });
+    cachedStrategyPlan = plan;
+    return plan;
+  }
+
+  $: strategyActionPlan = analysis
+    ? computeMemoizedStrategyPlan(
+        normalizedSymbol,
+        completedPriceActionCandles(timeframeCandles['5m'] ?? [], nowMs),
+        completedPriceActionCandles(timeframeCandles['15m'] ?? [], nowMs),
+        completedPriceActionCandles(timeframeCandles['60m'] ?? [], nowMs),
+        completedDailyCandles(analysis),
+        activeTimeframeCandles,
+        priceDigits,
+        volumeSupported,
+        analysis.quant.direction_score
+      )
+    : null;
+
+  $: targetPriceCacheKey = analysis ? `${analysis.symbol}:${selectedTimeframe}` : '';
+  $: if (
+    showTargetPrices
+    && analysis
+    && targetPriceCacheKey
+    && activeTimeframeCandles.length >= 12
+    && (!targetPriceCache[targetPriceCacheKey]
+      || (!isDailyPlusTimeframe(selectedTimeframe)
+        && strategyActionPlan?.ready
+        && !targetPriceCache[targetPriceCacheKey]?.plan.modeLabel.startsWith('策略')))
+  ) {
+    computeAndCacheTargetPrice(
+      targetPriceCacheKey,
+      activeTimeframeCandles,
+      completedDailyCandles(analysis),
+      timeframeAnalysis?.score ?? 0,
+      analysis.quant.direction_score,
+      timeframeAnalysis?.vwap ?? null,
+      `tp-${selectedTimeframe}`,
+      isDailyPlusTimeframe(selectedTimeframe) ? null : strategyActionPlan
+    );
+  }
+  $: cachedTargetPriceEntry = showTargetPrices && targetPriceCacheKey ? targetPriceCache[targetPriceCacheKey] ?? null : null;
+  $: cachedTargetPriceStatus = cachedTargetPriceEntry
+    ? evaluateTargetPriceStatus(cachedTargetPriceEntry.plan, activeTimeframeCandles)
+    : 'active';
+  $: targetPriceLines = cachedTargetPriceEntry ? projectCachedTargetLines(cachedTargetPriceEntry, activeTimeframeCandles) : [];
+  $: displayTargetLines = activeAgyOverlayLines.length ? activeAgyOverlayLines : targetPriceLines;
+  $: timeframeDisplayLines = displayTargetLines.length
+    ? [...timeframeChartOverlays.lines, ...displayTargetLines]
+    : timeframeChartOverlays.lines;
+
+  $: dailyTargetPriceCacheKey = analysis ? `${analysis.symbol}:1D` : '';
+  $: if (showTargetPrices && analysis && dailyTargetPriceCacheKey && completedDailyCandles(analysis).length >= 12 && !targetPriceCache[dailyTargetPriceCacheKey]) {
+    computeAndCacheTargetPrice(
+      dailyTargetPriceCacheKey,
+      completedDailyCandles(analysis),
+      completedDailyCandles(analysis),
+      analysis.quant.direction_score,
+      analysis.monthly.score,
+      null,
+      'tp-daily'
+    );
+  }
+  $: dailyCachedTargetPriceEntry = showTargetPrices && dailyTargetPriceCacheKey ? targetPriceCache[dailyTargetPriceCacheKey] ?? null : null;
+  $: dailyTargetPriceLines = analysis && dailyCachedTargetPriceEntry
+    ? projectCachedTargetLines(dailyCachedTargetPriceEntry, completedDailyCandles(analysis))
+    : [];
+  $: dailyDisplayLines = dailyTargetPriceLines.length
+    ? [...dailyChartOverlays.lines, ...dailyTargetPriceLines]
+    : dailyChartOverlays.lines;
+
+  $: dailyDisplayMarkers = analysis
+    ? [
+        ...dailyChartOverlays.markers,
+        ...toTradeChartMarkers(tradeMarks, completedDailyCandles(analysis), false)
+      ]
+    : dailyChartOverlays.markers;
+
   async function loadAnalysis() {
     if (loading) return;
     loading = true;
@@ -527,6 +1117,7 @@
       void ensureTimeframeData(selectedTimeframe);
       ensureHigherTimeframeChannelData(selectedTimeframe);
       void refreshOrderBookSnapshot();
+      void refreshTradeMarks(analysis.symbol);
       void ensureRealtimeAutoStart();
     } catch (error) {
       errorMessage = String(error);
@@ -537,6 +1128,8 @@
 
   function loadDemo() {
     demoMode = true;
+    void setActiveSymbol(null);
+    tradeMarks = [];
     const compactInput = symbol.trim().toUpperCase().replace(/[^A-Z]/g, '');
     const wantsFxDemo = demoMarket === 'fx' || normalizedSymbol.startsWith('FX.') || /^[A-Z]{6}$/.test(compactInput);
     demoMarket = wantsFxDemo ? 'fx' : 'stock';
@@ -706,6 +1299,14 @@
   $: vwapSupportedForSelected = supportsIntradaySessionVwap(selectedTimeframe, volumeSupported);
   $: activeTimeframeCandles = timeframeCandles[selectedTimeframe] ?? [];
   $: activeTimeframeConfig = timeframeConfigs[selectedTimeframe];
+  $: if (analysis && !demoMode) {
+    void setActiveContext({
+      symbol: analysis.symbol,
+      timeframe: selectedTimeframe,
+      ktype: activeTimeframeConfig.ktype,
+      anchorMode: paAnchorMode
+    });
+  }
   $: syncTimeframePriceActionInput(activeTimeframeCandles, selectedTimeframe, nowMs);
   $: scheduleTimeframeOverlayCalculation(
     activeTimeframeCandles,
@@ -1149,6 +1750,11 @@
 
   function requiredAnchorTimeframes(period: Timeframe, mode: PaAnchorMode = paAnchorMode): Timeframe[] {
     const set = new Set<Timeframe>(anchorTimeframesForSelection(period, mode));
+    if (!isDailyPlusTimeframe(period)) {
+      set.add('5m');
+      set.add('15m');
+      set.add('60m');
+    }
     if (overlayToggles['5m:channel'] && mode !== 'local') {
       for (const chTf of higherTimeframesForDetail(period)) {
         set.add(chTf);
@@ -1222,7 +1828,7 @@
         void ensureTimeframeData(target);
         continue;
       }
-      if (target === '30m' || target === '60m' || target === '240m') {
+      if (target === '15m' || target === '30m' || target === '60m' || target === '240m') {
         const latestEnd = (timeframeCandles[target] ?? []).at(-1)?.time_key ?? 0;
         const staleCompletedEnd = latestEnd > 0
           && nowMs > latestEnd + 5_000
@@ -1241,7 +1847,7 @@
   function maybeAutoRefreshHigherTimeframeChannels(): void {
     if (!analysis || demoMode) return;
     for (const target of requiredAnchorTimeframes(selectedTimeframe, paAnchorMode)) {
-      if (target !== '30m' && target !== '60m' && target !== '240m') continue;
+      if (target !== '15m' && target !== '30m' && target !== '60m' && target !== '240m') continue;
       const latest = (timeframeCandles[target] ?? []).at(-1);
       if (!latest || nowMs <= latest.time_key + 5_000) continue;
       const refreshState = higherTimeframeRefreshState[target];
@@ -1819,7 +2425,7 @@
   <header class="topbar">
     <div class="brand-cluster">
       <div class="eyebrow">PA / Order Flow</div>
-      <h1>HnStockView</h1>
+      <h1>HnStock</h1>
     </div>
     <div class="main-tabs" role="tablist" aria-label="主功能页签">
       {#each mainTabs as tab (tab.id)}
@@ -2308,8 +2914,8 @@
             height={260}
             fillHeight={true}
             intraday={activeTimeframeConfig.subdaily}
-            overlays={timeframeChartOverlays.lines}
-            markers={timeframeChartOverlays.markers}
+            overlays={timeframeDisplayLines}
+            markers={timeframeDisplayMarkers}
             visibleBars={activeTimeframeConfig.visibleBars}
             resetKey={`${analysis.symbol}-${selectedTimeframe}`}
             countdownText={activeTimeframeConfig.subdaily ? timeframeCountdown : ''}
@@ -2329,6 +2935,7 @@
             showCvd={showCvd}
             orderflow={liveOrderflow}
             onNearLeftEdge={() => void loadEarlierTimeframeHistory()}
+            onCandleClick={tradeMarkMode !== 'off' ? (payload) => void handleCandleMarkClick(payload) : undefined}
           />
           {/key}
           {#if activeTimeframeConfig.subdaily && rightOverlayMode === 'orderbook'}
@@ -2362,129 +2969,395 @@
         </section>
 
         <aside class="panel analysis-panel">
-          <div class="panel-header compact">
-            <h3>{activeTimeframeConfig.label}价格行为</h3>
-            <span class="confidence">{timeframeOverlayPending || timeframeAnalysisPending ? '异步分析中' : `置信度 ${timeframeAnalysis?.confidence ?? '--'}`}</span>
-          </div>
-          {#if timeframeAnalysis}
-            <div class="pa-mtf-summary">
-              <div class="pa-mtf-row">
-                <span>高周期背景</span>
-                <strong>
-                  {timeframeAnalysis.htf_context ?? '当前周期独立评估'}
-                  {#if timeframeAnalysis.alignment === 'aligned'}
-                    <em class="pa-align-badge aligned">大小周期共振</em>
-                  {:else if timeframeAnalysis.alignment === 'counter'}
-                    <em class="pa-align-badge counter">大小周期冲突</em>
-                  {/if}
-                </strong>
-              </div>
-              {#if timeframeAnalysis.key_location}
-                <div class="pa-mtf-row">
-                  <span>关键位置</span>
-                  <strong>{timeframeAnalysis.key_location}</strong>
-                </div>
-              {/if}
-              {#if timeframeAnalysis.ltf_trigger}
-                <div class="pa-mtf-row">
-                  <span>本级执行</span>
-                  <strong>{timeframeAnalysis.ltf_trigger}</strong>
-                </div>
-              {/if}
+          <div class="panel-header compact analysis-top-bar">
+            <div class="analysis-title-group">
+              <h3>{activeTimeframeConfig.shortLabel} PA</h3>
+              <span class="confidence stable-confidence" class:syncing={timeframeOverlayPending || timeframeAnalysisPending}>
+                置信度 {timeframeAnalysis?.confidence ?? '--'}
+                <i class="sync-dot" aria-hidden="true"></i>
+              </span>
             </div>
-            <div class="metric-grid">
-              <div><span>本级结构</span><strong>{timeframeAnalysis.structure}</strong></div>
-              <div>
-                <span>收盘 / 较昨收</span>
-                <strong class="session-price-metric">
-                  <span>{displayPrice(activeSessionStats?.close ?? timeframeAnalysis.close)}</span>
-                  {#if activeSessionStats && activeTimeframeConfig.subdaily && activeSessionStats.previousClosePct !== null}
-                    <em class={signedClass(activeSessionStats.previousClosePct)}>昨 {activeSessionStats.previousClosePct >= 0 ? '+' : ''}{activeSessionStats.previousClosePct.toFixed(2)}%</em>
-                  {/if}
-                </strong>
-              </div>
-              {#if vwapSupportedForSelected}
-                <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:vwap']} on:click={() => toggleOverlay('5m:vwap')}>
-                  <span>日内 VWAP · 点击画线</span><strong>{displayPrice(timeframeAnalysis.vwap)}</strong>
-                </button>
-                <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:vwap']} on:click={() => toggleOverlay('5m:vwap')}>
-                  <span>偏离 VWAP · 点击画线</span><strong class={signedClass(timeframeAnalysis.vwap_distance_pct)}>{formatPercent(timeframeAnalysis.vwap_distance_pct)}</strong>
-                </button>
-              {:else if activeTimeframeConfig.subdaily && !volumeSupported}
-                <div><span>VWAP / 量能</span><strong>不适用</strong></div>
-              {/if}
-              <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:fibonacci']} on:click={() => toggleOverlay('5m:fibonacci')}>
-                <span>Fib 波段 · 点击画线</span><strong>{timeframeAnalysis.active_fib_summary ?? '无显著波段'}</strong>
-              </button>
-              <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:ma']} on:click={() => toggleOverlay('5m:ma')}>
-                <span>EMA20 / EMA50 · 点击画线</span><strong>{displayPrice(timeframeAnalysis.ma_fast)} / {displayPrice(timeframeAnalysis.ma_slow)}</strong>
-              </button>
-              {#if volumeSupported}
-                <div><span>量能比</span><strong>{timeframeAnalysis.volume_ratio?.toFixed(2) ?? '--'}x</strong></div>
-              {/if}
-              <div>
-                <span>RSI14 / ATR</span>
-                <strong>{timeframeAnalysis.rsi14?.toFixed(1) ?? '--'}{timeframeAnalysis.atr_pct ? ` · ${timeframeAnalysis.atr_pct.toFixed(2)}%` : ''}</strong>
-              </div>
-              <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:range']} on:click={() => toggleOverlay('5m:range')}>
-                <span>关键高低点 · 点击画线</span>
-                <strong>{timeframeAnalysis.key_level_status ?? (timeframeAnalysis.breakout ? '突破' : timeframeAnalysis.breakdown ? '跌破' : '区间内')}</strong>
-              </button>
-            </div>
-          {:else}
-            <div class="empty-state pa-loading">
-              {activeTimeframeCandles.length ? '正在异步计算多周期 PA 结构…' : '等待当前周期 K 线数据…'}
-            </div>
-          {/if}
-          <div class="overlay-control-row">
-            <span>结构源</span>
-            {#each paAnchorOptions as option}
+            <div class="agy-cta-group">
               <button
                 type="button"
-                class:active={paAnchorMode === option.value}
-                title={option.hint}
-                on:click={() => setPaAnchorMode(option.value)}
+                class="gemini-cta-btn"
+                disabled={agyRunning}
+                title="使用当前选定模型独立分析局部盘面、五档盘口与量价资金"
+                on:click={() => void runAgyEnhance()}
               >
-                {option.label}
+                {agyButtonLabel}
               </button>
-            {/each}
-          </div>
-          <div class="overlay-control-row">
-            <span>自动标记</span>
-            <button type="button" class:active={overlayToggles['5m:triangle']} on:click={() => toggleOverlay('5m:triangle')}>三角</button>
-            <button type="button" class:active={overlayToggles['5m:channel']} on:click={() => toggleOverlay('5m:channel')}>通道</button>
-            <button type="button" class:active={overlayToggles['5m:fibonacci']} on:click={() => toggleOverlay('5m:fibonacci')}>斐波那契</button>
-            <button type="button" class:active={overlayToggles['5m:pa']} on:click={() => toggleOverlay('5m:pa')}>PA标注</button>
-            <button type="button" class:active={overlayToggles['5m:compact-labels']} on:click={() => toggleOverlay('5m:compact-labels')} title="保留关键标记，隐藏重复或低优先级文字">简洁</button>
-            <PriceActionHelp />
-          </div>
-          <div class="overlay-control-row">
-            <span>参考线</span>
-            <button type="button" class:active={overlayToggles['5m:session-open']} on:click={() => toggleOverlay('5m:session-open')}>开盘价</button>
-            <button type="button" class:active={overlayToggles['5m:prev-close']} on:click={() => toggleOverlay('5m:prev-close')}>昨收价</button>
-          </div>
-          <div class="overlay-control-row">
-            <span>筹码/量流</span>
-            {#each RIGHT_OVERLAY_OPTIONS as option (option.id)}
               <button
                 type="button"
-                class:active={rightOverlayMode === option.id}
-                title={option.desc}
-                on:click={() => selectRightOverlayMode(option.id)}
+                class="agy-settings-icon-btn"
+                title="切换模型或配置本地 agy CLI"
+                on:click={() => void openAgyModal()}
               >
-                {option.name}
+                ▾
               </button>
-            {/each}
+            </div>
+          </div>
+
+          <div class="analysis-subtabs" role="tablist" aria-label="右侧分析视图切换">
             <button
               type="button"
-              class:active={showCvd}
-              title="在成交量区叠加累计量价净差 CVD 曲线"
-              on:click={toggleShowCvd}
+              role="tab"
+              aria-selected={analysisPanelTab === 'strategy'}
+              class:active={analysisPanelTab === 'strategy'}
+              on:click={() => selectAnalysisPanelTab('strategy')}
             >
-              CVD
+              策略
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={analysisPanelTab === 'metrics'}
+              class:active={analysisPanelTab === 'metrics'}
+              on:click={() => selectAnalysisPanelTab('metrics')}
+            >
+              指标
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={analysisPanelTab === 'layers'}
+              class:active={analysisPanelTab === 'layers'}
+              on:click={() => selectAnalysisPanelTab('layers')}
+            >
+              图层
             </button>
           </div>
-          <div class="subdued overlay-pending" class:overlay-pending-hidden={!timeframeOverlayPending}>PA 标注异步计算中，切换周期不会阻塞界面。</div>
+
+          {#if analysisPanelTab === 'strategy'}
+            {#if agyRunning}
+              <div class="inline-agy-status">
+                正在使用 {formatAgyModelLabel(agyModel, agyModels)} 分析中 · {agyElapsedSecs}s（High/XHigh 模型通常耗时 40-120s）
+              </div>
+            {/if}
+            {#if agyError && !showAgyModal}
+              <div class="inline-agy-error">
+                <span>{agyError}</span>
+                <button type="button" on:click={() => void openAgyModal()}>设置</button>
+              </div>
+            {/if}
+            {#if activeAgyEntry}
+              <div class="strategy-view-switch">
+                <button
+                  type="button"
+                  class:active={strategyCardView === 'enhanced'}
+                  on:click={() => { strategyCardView = 'enhanced'; }}
+                >
+                  {formatAgyModelLabel(activeAgyEntry.model ?? '', agyModels)} 报告
+                </button>
+                <button
+                  type="button"
+                  class:active={strategyCardView === 'builtin'}
+                  on:click={() => { strategyCardView = 'builtin'; }}
+                >
+                  内置策略
+                </button>
+              </div>
+            {/if}
+
+            {#if activeAgyEntry && strategyCardView === 'enhanced'}
+              {#if activeAgyPlan}
+                <div class="strategy-action-card agy-enhanced-card">
+                  <div class="strategy-action-header">
+                    <span class="strategy-title">
+                      {formatAgyModelLabel(activeAgyEntry.model ?? '', agyModels)} · {(activeAgyEntry.durationMs / 1000).toFixed(0)}s
+                    </span>
+                    <em class={`strategy-badge tone-${activeAgyPlan.tone}`}>{activeAgyPlan.stanceLabel}</em>
+                  </div>
+                  {#if activeAgyPlan.headline}
+                    <div class="agy-headline">{activeAgyPlan.headline}</div>
+                  {/if}
+                  {#if activeAgyPlan.observations.length}
+                    <div class="strategy-signals">
+                      {#each activeAgyPlan.observations as obs}
+                        <span class={`strategy-chip tone-${obs.tone}`}>
+                          <i>{obs.label}</i><b>{obs.value}</b>
+                        </span>
+                      {/each}
+                    </div>
+                  {/if}
+                  {#if activeAgyPlan.levels.length}
+                    <div class="strategy-zones">
+                      {#each activeAgyPlan.levels as lv}
+                        <div class={`strategy-zone-item ${lv.kind === 'resistance' ? 'sell' : lv.kind === 'support' ? 'buy' : lv.kind === 'stop' ? 'stop' : 'trigger'}`}>
+                          <span>{lv.label}</span>
+                          <strong>{formatStrategyZone(lv.low, lv.high)}</strong>
+                          {#if lv.reason}
+                            <small title={lv.reason}>{lv.reason}</small>
+                          {/if}
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+                  {#if activeAgyPlan.scenarios.length}
+                    <div class="agy-scenarios">
+                      {#each activeAgyPlan.scenarios as sc}
+                        <div class={`agy-scenario-item tone-${sc.tone}`}>
+                          <div class="agy-scenario-head">
+                            <em>{sc.title}</em>
+                            {#if sc.trigger}
+                              <span>{sc.trigger}</span>
+                            {/if}
+                          </div>
+                          {#if sc.action}
+                            <div class="agy-scenario-action">{sc.action}</div>
+                          {/if}
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+                  {#if activeAgyPlan.riskNote}
+                    <div class="agy-correction-note">风控：{activeAgyPlan.riskNote}</div>
+                  {/if}
+                  <div class="inline-enhanced-meta embedded">
+                    <span>{formatTime(activeAgyEntry.computedAtMs)}{activeAgyPlan.confidence ? ` · 置信度 ${activeAgyPlan.confidence}` : ''}{activeAgyPlan.levels.length ? ' · 关键位已画线' : ''}</span>
+                    <div class="inline-enhanced-actions">
+                      <button type="button" on:click={() => void copyAgyText('result')}>{agyCopied === 'result' ? '已复制' : 'JSON'}</button>
+                      <button type="button" on:click={() => { showAgyModal = true; }}>详情</button>
+                    </div>
+                  </div>
+                </div>
+              {:else}
+                <div class="inline-enhanced-report">
+                  <div class="inline-enhanced-meta">
+                    <span>{formatTime(activeAgyEntry.computedAtMs)} · {(activeAgyEntry.durationMs / 1000).toFixed(1)}s</span>
+                    <div class="inline-enhanced-actions">
+                      <button type="button" on:click={() => void copyAgyText('result')}>{agyCopied === 'result' ? '已复制' : '复制'}</button>
+                      <button type="button" on:click={() => { showAgyModal = true; }}>放大</button>
+                    </div>
+                  </div>
+                  <pre class="inline-enhanced-body">{activeAgyEntry.output}</pre>
+                </div>
+              {/if}
+            {:else if strategyActionPlan?.ready}
+              <div class="strategy-action-card">
+                <div class="strategy-action-header">
+                  <span class="strategy-title">1D → 60m/15m → 5m</span>
+                  <em class={`strategy-badge tone-${strategyActionPlan.actionTone}`}>{strategyActionPlan.actionBadge}</em>
+                </div>
+                {#if strategyActionPlan.signals.length}
+                  <div class="strategy-signals">
+                    {#each strategyActionPlan.signals as sig}
+                      <span class={`strategy-chip tone-${sig.tone}`}>
+                        <i>{sig.label}</i><b>{sig.value}</b>
+                      </span>
+                    {/each}
+                  </div>
+                {/if}
+                <div class="strategy-zones">
+                  {#if strategyActionPlan.sellZone}
+                    <div class="strategy-zone-item sell">
+                      <span>{strategyActionPlan.sellZone.label}</span>
+                      <strong>{formatStrategyZone(strategyActionPlan.sellZone.low, strategyActionPlan.sellZone.high)}</strong>
+                      <small>{strategyActionPlan.sellZone.sources.join(' · ')}</small>
+                    </div>
+                  {/if}
+                  {#if strategyActionPlan.buyZone1}
+                    <div class="strategy-zone-item buy">
+                      <span>{strategyActionPlan.buyZone1.label}</span>
+                      <strong>{formatStrategyZone(strategyActionPlan.buyZone1.low, strategyActionPlan.buyZone1.high)}</strong>
+                      <small>{strategyActionPlan.buyZone1.sources.join(' · ')}</small>
+                    </div>
+                  {/if}
+                  {#if strategyActionPlan.buyZone2}
+                    <div class="strategy-zone-item buy">
+                      <span>{strategyActionPlan.buyZone2.label}</span>
+                      <strong>{formatStrategyZone(strategyActionPlan.buyZone2.low, strategyActionPlan.buyZone2.high)}</strong>
+                      <small>{strategyActionPlan.buyZone2.sources.join(' · ')}</small>
+                    </div>
+                  {/if}
+                  {#if strategyActionPlan.confirmAddPrice !== null || strategyActionPlan.invalidationPrice !== null}
+                    <div class="strategy-zone-item trigger">
+                      <span>转强加仓 / 失效位</span>
+                      <strong>
+                        {strategyActionPlan.confirmAddPrice !== null ? formatPrice(strategyActionPlan.confirmAddPrice, priceDigits) : '--'}
+                        /
+                        {strategyActionPlan.invalidationPrice !== null ? formatPrice(strategyActionPlan.invalidationPrice, priceDigits) : '--'}
+                      </strong>
+                      <small>{strategyActionPlan.invalidationCondition}</small>
+                    </div>
+                  {/if}
+                </div>
+                <ul class="strategy-rules">
+                  {#each strategyActionPlan.rules as rule}
+                    <li>{rule}</li>
+                  {/each}
+                </ul>
+              </div>
+            {:else}
+              <div class="empty-state pa-loading">
+                正在补齐 1D / 60m / 15m / 5m 周期数据以生成定量策略…
+              </div>
+            {/if}
+
+            <div class="strategy-quick-bar">
+              <span>图上目标价</span>
+              <div class="strategy-quick-actions">
+                <button type="button" class:active={showTargetPrices} on:click={toggleShowTargetPrices}>
+                  {showTargetPrices ? '显示中' : '关闭'}
+                </button>
+                <button type="button" disabled={!showTargetPrices || activeTimeframeCandles.length < 6} on:click={refreshActiveTargetPrices}>
+                  重算
+                </button>
+              </div>
+            </div>
+          {:else if analysisPanelTab === 'metrics'}
+            {#if timeframeAnalysis}
+              <div class="pa-mtf-summary">
+                <div class="pa-mtf-row">
+                  <span>高周期背景</span>
+                  <strong>
+                    {timeframeAnalysis.htf_context ?? '当前周期独立评估'}
+                    {#if timeframeAnalysis.alignment === 'aligned'}
+                      <em class="pa-align-badge aligned">共振</em>
+                    {:else if timeframeAnalysis.alignment === 'counter'}
+                      <em class="pa-align-badge counter">冲突</em>
+                    {/if}
+                  </strong>
+                </div>
+                {#if timeframeAnalysis.key_location}
+                  <div class="pa-mtf-row">
+                    <span>关键位置</span>
+                    <strong>{timeframeAnalysis.key_location}</strong>
+                  </div>
+                {/if}
+                {#if timeframeAnalysis.ltf_trigger}
+                  <div class="pa-mtf-row">
+                    <span>本级执行</span>
+                    <strong>{timeframeAnalysis.ltf_trigger}</strong>
+                  </div>
+                {/if}
+              </div>
+              <div class="metric-grid">
+                <div><span>本级结构</span><strong>{timeframeAnalysis.structure}</strong></div>
+                <div>
+                  <span>收盘 / 较昨收</span>
+                  <strong class="session-price-metric">
+                    <span>{displayPrice(activeSessionStats?.close ?? timeframeAnalysis.close)}</span>
+                    {#if activeSessionStats && activeTimeframeConfig.subdaily && activeSessionStats.previousClosePct !== null}
+                      <em class={signedClass(activeSessionStats.previousClosePct)}>昨 {activeSessionStats.previousClosePct >= 0 ? '+' : ''}{activeSessionStats.previousClosePct.toFixed(2)}%</em>
+                    {/if}
+                  </strong>
+                </div>
+                {#if vwapSupportedForSelected}
+                  <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:vwap']} on:click={() => toggleOverlay('5m:vwap')}>
+                    <span>日内 VWAP · 画线</span><strong>{displayPrice(timeframeAnalysis.vwap)}</strong>
+                  </button>
+                  <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:vwap']} on:click={() => toggleOverlay('5m:vwap')}>
+                    <span>偏离 VWAP · 画线</span><strong class={signedClass(timeframeAnalysis.vwap_distance_pct)}>{formatPercent(timeframeAnalysis.vwap_distance_pct)}</strong>
+                  </button>
+                {:else if activeTimeframeConfig.subdaily && !volumeSupported}
+                  <div><span>VWAP / 量能</span><strong>不适用</strong></div>
+                {/if}
+                <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:fibonacci']} on:click={() => toggleOverlay('5m:fibonacci')}>
+                  <span>Fib 波段 · 画线</span><strong>{timeframeAnalysis.active_fib_summary ?? '无显著波段'}</strong>
+                </button>
+                <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:ma']} on:click={() => toggleOverlay('5m:ma')}>
+                  <span>EMA20 / EMA50 · 画线</span><strong>{displayPrice(timeframeAnalysis.ma_fast)} / {displayPrice(timeframeAnalysis.ma_slow)}</strong>
+                </button>
+                {#if volumeSupported}
+                  <div><span>量能比</span><strong>{timeframeAnalysis.volume_ratio?.toFixed(2) ?? '--'}x</strong></div>
+                {/if}
+                <div>
+                  <span>RSI14 / ATR</span>
+                  <strong>{timeframeAnalysis.rsi14?.toFixed(1) ?? '--'}{timeframeAnalysis.atr_pct ? ` · ${timeframeAnalysis.atr_pct.toFixed(2)}%` : ''}</strong>
+                </div>
+                <button type="button" class="metric-card clickable" class:active={overlayToggles['5m:range']} on:click={() => toggleOverlay('5m:range')}>
+                  <span>关键高低点 · 画线</span>
+                  <strong>{timeframeAnalysis.key_level_status ?? (timeframeAnalysis.breakout ? '突破' : timeframeAnalysis.breakdown ? '跌破' : '区间内')}</strong>
+                </button>
+              </div>
+            {:else}
+              <div class="empty-state pa-loading">
+                {activeTimeframeCandles.length ? '正在异步计算多周期 PA 结构…' : '等待当前周期 K 线数据…'}
+              </div>
+            {/if}
+          {:else}
+            <div class="layers-group">
+              <div class="overlay-control-row">
+                <span>结构源</span>
+                {#each paAnchorOptions as option}
+                  <button
+                    type="button"
+                    class:active={paAnchorMode === option.value}
+                    title={option.hint}
+                    on:click={() => setPaAnchorMode(option.value)}
+                  >
+                    {option.label}
+                  </button>
+                {/each}
+              </div>
+              <div class="overlay-control-row">
+                <span>自动标记</span>
+                <button type="button" class:active={overlayToggles['5m:triangle']} on:click={() => toggleOverlay('5m:triangle')}>三角</button>
+                <button type="button" class:active={overlayToggles['5m:channel']} on:click={() => toggleOverlay('5m:channel')}>通道</button>
+                <button type="button" class:active={overlayToggles['5m:fibonacci']} on:click={() => toggleOverlay('5m:fibonacci')}>斐波那契</button>
+                <button type="button" class:active={overlayToggles['5m:pa']} on:click={() => toggleOverlay('5m:pa')}>PA标注</button>
+                <button type="button" class:active={overlayToggles['5m:compact-labels']} on:click={() => toggleOverlay('5m:compact-labels')} title="保留关键标记，隐藏重复或低优先级文字">简洁</button>
+                <PriceActionHelp />
+              </div>
+              <div class="overlay-control-row">
+                <span>目标价</span>
+                <button
+                  type="button"
+                  class:active={showTargetPrices}
+                  title="开启后使用缓存的目标价与失效位，仅在点击重算时更新"
+                  on:click={toggleShowTargetPrices}
+                >
+                  {showTargetPrices ? '显示中' : '关闭'}
+                </button>
+                <button
+                  type="button"
+                  disabled={!showTargetPrices || activeTimeframeCandles.length < 6}
+                  title="按当前最新 K 线重新计算并覆盖缓存目标价"
+                  on:click={refreshActiveTargetPrices}
+                >
+                  重算
+                </button>
+                {#if cachedTargetPriceEntry}
+                  <small class="target-cache-meta">
+                    {cachedTargetPriceEntry.plan.modeLabel} · {targetStatusLabel(cachedTargetPriceStatus)}
+                    {#if cachedTargetPriceEntry.plan.lowRrWarning}
+                      · RR不足
+                    {:else if cachedTargetPriceEntry.plan.rr2 !== null}
+                      · RR {cachedTargetPriceEntry.plan.rr2.toFixed(1)}
+                    {/if}
+                  </small>
+                {/if}
+              </div>
+              <div class="overlay-control-row">
+                <span>参考线</span>
+                <button type="button" class:active={overlayToggles['5m:session-open']} on:click={() => toggleOverlay('5m:session-open')}>开盘价</button>
+                <button type="button" class:active={overlayToggles['5m:prev-close']} on:click={() => toggleOverlay('5m:prev-close')}>昨收价</button>
+              </div>
+              <div class="overlay-control-row">
+                <span>筹码/量流</span>
+                {#each RIGHT_OVERLAY_OPTIONS as option (option.id)}
+                  <button
+                    type="button"
+                    class:active={rightOverlayMode === option.id}
+                    title={option.desc}
+                    on:click={() => selectRightOverlayMode(option.id)}
+                  >
+                    {option.name}
+                  </button>
+                {/each}
+                <button
+                  type="button"
+                  class:active={showCvd}
+                  title="在成交量区叠加累计量价净差 CVD 曲线"
+                  on:click={toggleShowCvd}
+                >
+                  CVD
+                </button>
+              </div>
+            </div>
+          {/if}
+          <div class="subdued overlay-pending stable-pending" class:overlay-pending-hidden={!timeframeOverlayPending}>PA 标注异步更新中…</div>
         </aside>
       </div>
     {:else if activeTab === 'long-term'}
@@ -2518,8 +3391,8 @@
                     height={220}
                     fillHeight={true}
                     intraday={false}
-                    overlays={dailyChartOverlays.lines}
-                    markers={dailyChartOverlays.markers}
+                    overlays={dailyDisplayLines}
+                    markers={dailyDisplayMarkers}
                     showVolume={volumeSupported}
                     priceDigits={priceDigits}
                     symbol={analysis.symbol}
@@ -2808,4 +3681,93 @@
       </section>
     {/if}
   </div>
+
+  {#if showAgyModal && analysis}
+    <div class="gemini-modal-backdrop" role="presentation" on:click|self={() => { showAgyModal = false; }}>
+      <div class="gemini-modal" role="dialog" aria-modal="true" aria-label="AGY CLI 强化分析">
+        <div class="gemini-modal-header">
+          <div>
+            <h3>AGY 强化分析 · {analysis.symbol}</h3>
+            <small>
+              {#if activeAgyEntry}
+                上次完成 {formatTime(activeAgyEntry.computedAtMs)} · 耗时 {(activeAgyEntry.durationMs / 1000).toFixed(1)}s{activeAgyEntry.model ? ` · ${activeAgyEntry.model}` : ''}
+              {:else}
+                使用本地 agy 登录态，独立分析当前周期局部 K 线、五档盘口与实时资金流
+              {/if}
+            </small>
+          </div>
+          <div class="gemini-modal-actions">
+            <select
+              class="agy-model-select"
+              bind:value={agyModel}
+              on:change={saveAgySettings}
+              disabled={agyRunning}
+              aria-label="选择 AGY 模型"
+            >
+              <option value="">默认模型</option>
+              {#each agyModels as opt (opt.id)}
+                <option value={opt.id}>{opt.label}</option>
+              {/each}
+              {#if agyModel && !agyModels.some((m) => m.id === agyModel)}
+                <option value={agyModel}>{agyModel}</option>
+              {/if}
+            </select>
+            <button type="button" disabled={agyModelsLoading || agyRunning} on:click={() => void refreshAgyModels()}>
+              {agyModelsLoading ? '加载中…' : '刷新模型'}
+            </button>
+            <button type="button" class="primary" disabled={agyRunning} on:click={() => void runAgyEnhance()}>
+              {agyRunning ? '分析中…' : activeAgyEntry ? '重新分析' : '开始分析'}
+            </button>
+            <button type="button" on:click={() => void copyAgyText('prompt')}>{agyCopied === 'prompt' ? '已复制数据' : '复制数据'}</button>
+            {#if activeAgyEntry}
+              <button type="button" on:click={() => void copyAgyText('result')}>{agyCopied === 'result' ? '已复制报告' : '复制报告'}</button>
+            {/if}
+            <button type="button" on:click={() => { showAgyConfig = !showAgyConfig; }}>设置</button>
+            <button type="button" on:click={() => { showAgyModal = false; }}>关闭</button>
+          </div>
+        </div>
+
+        {#if showAgyConfig}
+          <div class="gemini-config-bar">
+            <label>
+              <span>agy 路径</span>
+              <input type="text" bind:value={agyCliPath} placeholder="留空自动探测 ~/.local/bin/agy 与 PATH" />
+            </label>
+            <button type="button" on:click={() => void probeAgyCli()}>检测</button>
+            {#if agyStatus}
+              <small class={agyStatus.available ? 'ok' : 'err'}>
+                {agyStatus.available
+                  ? `已就绪 ${agyStatus.version ?? ''} (${agyStatus.path ?? ''})`
+                  : (agyStatus.error ?? '未检测到')}
+              </small>
+            {/if}
+            <small class="agy-auth-note">鉴权完全复用本机 agy 登录态，软件不存储任何密钥。</small>
+          </div>
+        {/if}
+
+        <div class="gemini-modal-body">
+          {#if agyModelsError}
+            <div class="gemini-error">
+              <div>模型列表读取失败：{agyModelsError}</div>
+              <small>请在终端执行 <code>agy login</code> 完成本地登录后点击「刷新模型」。</small>
+            </div>
+          {/if}
+          {#if agyRunning}
+            <div class="gemini-loading">正在调用本地 agy CLI{agyModel ? ` (${agyModel})` : ''} 独立分析当前局部盘面与盘口…</div>
+          {/if}
+          {#if agyError}
+            <div class="gemini-error">
+              <div>{agyError}</div>
+              <small>若未安装或未登录，可在终端运行 <code>curl -fsSL https://antigravity.google/cli/install.sh | bash</code> 与 <code>agy login</code>。</small>
+            </div>
+          {/if}
+          {#if activeAgyEntry}
+            <pre class="gemini-output">{activeAgyEntry.output}</pre>
+          {:else if !agyRunning && !agyError}
+            <div class="gemini-empty">在上方选择模型后点击「开始分析」，软件将打包当前周期局部 K 线、五档盘口、主动成交与资金流交由本地 agy CLI 独立研判。</div>
+          {/if}
+        </div>
+      </div>
+    </div>
+  {/if}
 </main>

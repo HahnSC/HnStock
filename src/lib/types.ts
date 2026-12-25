@@ -85,6 +85,19 @@ export interface ChartMarker {
   size?: number;
 }
 
+export type TradeMarkSide = 'buy' | 'sell';
+
+export interface TradeMark {
+  id: number;
+  symbol: string;
+  side: TradeMarkSide;
+  time_key: number;
+  date: number;
+  price: number;
+  note: string | null;
+  created_at: number;
+}
+
 export interface AuthStatus {
   authenticated: boolean;
   has_refresh_token: boolean;

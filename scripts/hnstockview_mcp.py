@@ -15,28 +15,38 @@ PROTOCOL_VERSION = "2024-11-05"
 TOOLS = [
     {
         "name": "hn_symbols",
-        "description": "List all cached symbols, ktype counts, and latest time_key values from HnStockView SQLite.",
+        "description": "Return the active symbol currently displayed in HnStockView UI, its cached ktype counts, and latest time_key values.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
-        "name": "hn_snapshot",
-        "description": "Fetch multi-timeframe summary (1m/5m/15m/30m/60m/240m/1D/1M) and daily quant summary for a symbol.",
+        "name": "hn_report",
+        "description": "Generate a fast SQLite-only PA trading report (JSON + standard markdown) combining the user's active UI context (symbol/timeframe/anchor) with larger K-line timeframes (30m/60m/240m/1D/1W/1M), key levels, triggers, warnings, and persisted BUY/SELL marks.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "symbol": {"type": "string", "description": "Security symbol, e.g. 588170, SH.588170, XAUUSD"}
+                "symbol": {"type": "string", "description": "Optional symbol assertion; must match the active symbol displayed in UI."}
             },
-            "required": ["symbol"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "hn_snapshot",
+        "description": "Fetch multi-timeframe summary (1m/5m/15m/30m/60m/240m/1D/1M) and daily quant summary for the active symbol currently displayed in UI.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbol": {"type": "string", "description": "Optional symbol assertion; must match the active symbol displayed in UI."}
+            },
             "additionalProperties": False,
         },
     },
     {
         "name": "hn_candles",
-        "description": "Read cached candles for a symbol and ktype. Supports incremental fetching via since=<time_key>.",
+        "description": "Read cached candles for the active symbol currently displayed in UI. Supports incremental fetching via since=<time_key>.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "symbol": {"type": "string", "description": "Security symbol, e.g. 588170 or FX.XAUUSD"},
+                "symbol": {"type": "string", "description": "Optional symbol assertion; must match the active symbol displayed in UI."},
                 "ktype": {
                     "type": "integer",
                     "description": "1=1m, 10=3m, 6=5m, 26=10m, 7=15m, 8=30m, 9=60m, 14=120m, 29=180m, 15=240m, 2=1D, 3=1W, 4=1M",
@@ -45,20 +55,18 @@ TOOLS = [
                 "limit": {"type": "integer", "description": "Max bars (1-2400)", "default": 120},
                 "since": {"type": "integer", "description": "Only return bars with time_key > since (Unix ms)"},
             },
-            "required": ["symbol"],
             "additionalProperties": False,
         },
     },
     {
         "name": "hn_analysis",
-        "description": "Run Rust period PA analysis plus daily quant and monthly summaries for a symbol/ktype.",
+        "description": "Run Rust period PA analysis plus daily quant and monthly summaries for the active symbol currently displayed in UI.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "symbol": {"type": "string"},
+                "symbol": {"type": "string", "description": "Optional symbol assertion; must match the active symbol displayed in UI."},
                 "ktype": {"type": "integer", "default": 1},
             },
-            "required": ["symbol"],
             "additionalProperties": False,
         },
     },
@@ -106,20 +114,22 @@ def http_get(path: str, params: Optional[dict] = None) -> dict:
 def call_tool(name: str, args: dict) -> dict:
     if name == "hn_symbols":
         return http_get("/api/symbols")
+    if name == "hn_report":
+        return http_get("/api/report", {"symbol": args.get("symbol")})
     if name == "hn_snapshot":
-        return http_get("/api/snapshot", {"symbol": args["symbol"]})
+        return http_get("/api/snapshot", {"symbol": args.get("symbol")})
     if name == "hn_candles":
         return http_get(
             "/api/candles",
             {
-                "symbol": args["symbol"],
+                "symbol": args.get("symbol"),
                 "ktype": args.get("ktype", 1),
                 "limit": args.get("limit", 120),
                 "since": args.get("since"),
             },
         )
     if name == "hn_analysis":
-        return http_get("/api/analysis", {"symbol": args["symbol"], "ktype": args.get("ktype", 1)})
+        return http_get("/api/analysis", {"symbol": args.get("symbol"), "ktype": args.get("ktype", 1)})
     if name == "hn_indices":
         return http_get("/api/indices")
     if name == "hn_sectors":

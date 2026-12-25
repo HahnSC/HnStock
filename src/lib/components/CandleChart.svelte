@@ -55,6 +55,7 @@
   export let secondsVisible = false;
   export let viewScaleKey = 'default';
   export let onNearLeftEdge: (() => void) | undefined = undefined;
+  export let onCandleClick: ((payload: { candle: Candle; price: number }) => void) | undefined = undefined;
   // Last traded price from realtime quote pushes: ticks the stats line and the
   // right-edge quote badge between candle updates. Null falls back to candle close.
   export let livePrice: number | null = null;
@@ -93,6 +94,15 @@
     textColor: string;
     x: number;
     y: number;
+  }
+  interface RangeBoxGeometry {
+    key: string;
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+    fill: string;
+    border: string;
   }
   type ReferenceTagGeometry = {
     x: number;
@@ -134,6 +144,8 @@
   let lastHeadTimeKey = 0;
   let bidBookGeometry: BookGeometry | null = null;
   let lineTagGeometries: LineTagGeometry[] = [];
+  let vpPocTagY: number | null = null;
+  let rangeBoxGeometries: RangeBoxGeometry[] = [];
   let askBookGeometry: BookGeometry | null = null;
   let vpBarGeometries: VolumeProfileBarGeometry[] = [];
   let vpPocGeometry: VolumeProfilePocGeometry | null = null;
@@ -327,6 +339,7 @@
     });
     resizeObserver.observe(container);
     chart.timeScale().subscribeVisibleLogicalRangeChange(handleVisibleRangeChange);
+    chart.subscribeClick(handleChartClick);
     updateSeries();
     if (import.meta.env.DEV) {
       const registry = ((window as unknown as { __hnCharts?: Record<string, unknown> }).__hnCharts ??= {});
@@ -342,6 +355,7 @@
     if (edgeRetryTimer) clearTimeout(edgeRetryTimer);
     resizeObserver?.disconnect();
     chart?.timeScale().unsubscribeVisibleLogicalRangeChange(handleVisibleRangeChange);
+    chart?.unsubscribeClick(handleChartClick);
     if (bookLayoutFrame) cancelAnimationFrame(bookLayoutFrame);
     markerPlugin?.detach();
     overlaySeries.clear();
@@ -652,8 +666,9 @@
     }
     updateSessionReferenceTagLayout();
     updateLatestQuoteLayout();
-    updateLineTagLayout();
     updateVolumeProfileLayout();
+    updateLineTagLayout();
+    updateRangeBoxLayout();
     if (rightOverlayMode !== 'orderbook') {
       bidBookGeometry = null;
       askBookGeometry = null;
@@ -841,21 +856,19 @@
   function updateLineTagLayout() {
     if (!chart || !candleSeries || !container) {
       lineTagGeometries = [];
+      vpPocTagY = null;
       return;
     }
     const horizontal = horizontalOverlayLines();
-    if (!horizontal.length) {
+    if (!horizontal.length && !vpPocGeometry) {
       lineTagGeometries = [];
+      vpPocTagY = null;
       return;
     }
     const chartHeight = currentChartHeight();
-    const paneWidth = chart.timeScale().width();
-    const shellWidth = container.clientWidth;
-    const priceAxisWidth = Math.max(0, Math.ceil(chart.priceScale('right').width() || 0));
-    const plotRight = Math.max(1, Math.min(paneWidth, shellWidth - priceAxisWidth));
     const minY = 10;
     const maxY = Math.max(minY, chartHeight - 28);
-    const tags: Array<LineTagGeometry & { rawY: number }> = [];
+    const items: Array<{ isPoc: boolean; rawY: number; y: number; tag?: LineTagGeometry }> = [];
     for (const line of horizontal) {
       const price = line.points.at(-1)?.value ?? 0;
       const coordinate = candleSeries.priceToCoordinate(price);
@@ -863,46 +876,149 @@
       if (coordinate < 2 || coordinate > chartHeight - 2) continue;
       const priceText = formatChartPrice(price);
       const text = `${line.label} ${priceText}`;
-      tags.push({
-        key: line.key,
-        text,
-        color: line.color,
-        textColor: tagTextColor(line.color),
-        x: plotRight - 3,
+      items.push({
+        isPoc: false,
+        rawY: coordinate,
         y: Math.min(Math.max(coordinate, minY), maxY),
-        rawY: coordinate
+        tag: {
+          key: line.key,
+          text,
+          color: line.color,
+          textColor: tagTextColor(line.color),
+          x: 6,
+          y: Math.min(Math.max(coordinate, minY), maxY)
+        }
       });
     }
-    // Vertical collision control: lines cluster at nearby prices, so spread the
-    // tags by a minimum pixel gap while keeping their order price-faithful.
-    // Forward spread then backward clamp prevents bottom tags from being clipped.
-    tags.sort((a, b) => a.rawY - b.rawY);
+    if (vpPocGeometry && Number.isFinite(vpPocGeometry.y) && vpPocGeometry.y >= 2 && vpPocGeometry.y <= chartHeight - 2) {
+      items.push({
+        isPoc: true,
+        rawY: vpPocGeometry.y,
+        y: Math.min(Math.max(vpPocGeometry.y, minY), maxY)
+      });
+    }
+    // Vertical collision control: spread all rail tags (overlay lines + POC)
+    // by a minimum pixel gap while keeping their order price-faithful.
+    items.sort((a, b) => a.rawY - b.rawY);
     const minGap = 19;
-    for (let index = 1; index < tags.length; index += 1) {
-      const previous = tags[index - 1]!;
-      const current = tags[index]!;
+    for (let index = 1; index < items.length; index += 1) {
+      const previous = items[index - 1]!;
+      const current = items[index]!;
       if (current.y - previous.y < minGap) current.y = previous.y + minGap;
     }
-    if (tags.length) {
-      const overflow = tags[tags.length - 1]!.y - maxY;
+    if (items.length) {
+      const overflow = items[items.length - 1]!.y - maxY;
       if (overflow > 0) {
-        tags[tags.length - 1]!.y = maxY;
-        for (let index = tags.length - 2; index >= 0; index -= 1) {
-          const next = tags[index + 1]!;
-          const current = tags[index]!;
+        items[items.length - 1]!.y = maxY;
+        for (let index = items.length - 2; index >= 0; index -= 1) {
+          const next = items[index + 1]!;
+          const current = items[index]!;
           if (next.y - current.y < minGap) current.y = next.y - minGap;
         }
-        if (tags[0]!.y < minY) {
-          tags[0]!.y = minY;
-          for (let index = 1; index < tags.length; index += 1) {
-            const previous = tags[index - 1]!;
-            const current = tags[index]!;
+        if (items[0]!.y < minY) {
+          items[0]!.y = minY;
+          for (let index = 1; index < items.length; index += 1) {
+            const previous = items[index - 1]!;
+            const current = items[index]!;
             if (current.y - previous.y < minGap) current.y = previous.y + minGap;
           }
         }
       }
     }
-    lineTagGeometries = tags.map(({ rawY: _rawY, ...tag }) => tag);
+    let nextPocY: number | null = null;
+    const nextTags: LineTagGeometry[] = [];
+    for (const item of items) {
+      if (item.isPoc) {
+        nextPocY = item.y;
+      } else if (item.tag) {
+        nextTags.push({ ...item.tag, y: item.y });
+      }
+    }
+    vpPocTagY = nextPocY;
+    lineTagGeometries = nextTags;
+  }
+
+  function hexToRgba(hexColor: string, alpha: number): string {
+    const hex = hexColor.replace('#', '');
+    if (hex.length < 6) return `rgba(148, 163, 184, ${alpha})`;
+    const r = parseInt(hex.slice(0, 2), 16);
+    const g = parseInt(hex.slice(2, 4), 16);
+    const b = parseInt(hex.slice(4, 6), 16);
+    if (![r, g, b].every(Number.isFinite)) return `rgba(148, 163, 184, ${alpha})`;
+    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  }
+
+  function isRangeBoxOverlayKey(key: string): boolean {
+    return key.endsWith('-range-box-upper') || key.endsWith('-range-box-lower');
+  }
+
+  function updateRangeBoxLayout() {
+    if (!chart || !candleSeries || !container) {
+      rangeBoxGeometries = [];
+      return;
+    }
+    const overlayByKey = new Map(overlays.map((item) => [item.key, item]));
+    const rangeChannelPrefixes = new Set(
+      markers
+        .map((m) => m.text ?? '')
+        .filter((text) => text.includes('震荡通道'))
+        .map((text) => text.replace('震荡通道', '').trim())
+    );
+    const pairs: Array<{ key: string; upper: ChartOverlayLine; lower: ChartOverlayLine; color: string }> = [];
+    for (const overlay of overlays) {
+      if (overlay.key.endsWith('-range-box-upper')) {
+        const prefix = overlay.key.slice(0, -'-range-box-upper'.length);
+        const lower = overlayByKey.get(`${prefix}-range-box-lower`);
+        if (lower) pairs.push({ key: `${prefix}-range-box`, upper: overlay, lower, color: overlay.color || '#94a3b8' });
+      } else if (overlay.key.endsWith('-channel-upper') && rangeChannelPrefixes.size > 0) {
+        const prefix = overlay.key.slice(0, -'-channel-upper'.length);
+        const lower = overlayByKey.get(`${prefix}-channel-lower`);
+        const labelPrefix = overlay.label.replace('通道上轨', '').trim();
+        if (lower && rangeChannelPrefixes.has(labelPrefix)) {
+          pairs.push({ key: `${prefix}-channel-box`, upper: overlay, lower, color: overlay.color || '#a78bfa' });
+        }
+      }
+    }
+    if (!pairs.length) {
+      rangeBoxGeometries = [];
+      return;
+    }
+    const chartHeight = currentChartHeight();
+    const paneWidth = chart.timeScale().width();
+    const shellWidth = container.clientWidth;
+    const priceAxisWidth = Math.max(0, Math.ceil(chart.priceScale('right').width() || 0));
+    const plotRight = Math.max(1, Math.min(paneWidth, shellWidth - priceAxisWidth));
+    const boxes: RangeBoxGeometry[] = [];
+    for (const pair of pairs) {
+      const upperStart = pair.upper.points[0];
+      const upperEnd = pair.upper.points.at(-1);
+      const lowerStart = pair.lower.points[0];
+      const lowerEnd = pair.lower.points.at(-1);
+      if (!upperStart || !upperEnd || !lowerStart || !lowerEnd) continue;
+      const x1 = chart.timeScale().timeToCoordinate(overlayPointTime(upperStart));
+      const x2 = chart.timeScale().timeToCoordinate(overlayPointTime(upperEnd));
+      const yUpper = candleSeries.priceToCoordinate(Math.max(upperStart.value, upperEnd.value, lowerStart.value, lowerEnd.value));
+      const yLower = candleSeries.priceToCoordinate(Math.min(upperStart.value, upperEnd.value, lowerStart.value, lowerEnd.value));
+      if (
+        x1 === null || x2 === null || yUpper === null || yLower === null ||
+        ![x1, x2, yUpper, yLower].every(Number.isFinite)
+      ) continue;
+      const left = Math.max(0, Math.min(x1, x2));
+      const right = Math.min(plotRight, Math.max(x1, x2));
+      const top = Math.max(0, Math.min(yUpper, yLower));
+      const bottom = Math.min(chartHeight, Math.max(yUpper, yLower));
+      if (right - left < 2 || bottom - top < 2) continue;
+      boxes.push({
+        key: pair.key,
+        left,
+        top,
+        width: right - left,
+        height: bottom - top,
+        fill: hexToRgba(pair.color, 0.12),
+        border: hexToRgba(pair.color, 0.42)
+      });
+    }
+    rangeBoxGeometries = boxes;
   }
 
   function updateSessionReferenceTagLayout() {
@@ -1164,14 +1280,15 @@
 
   function syncOverlays() {
     if (!chart) return;
-    const wanted = new Set(overlays.map((item) => item.key));
+    const lineOverlays = overlays.filter((item) => !isRangeBoxOverlayKey(item.key));
+    const wanted = new Set(lineOverlays.map((item) => item.key));
     for (const [key, series] of overlaySeries) {
       if (!wanted.has(key)) {
         chart.removeSeries(series);
         overlaySeries.delete(key);
       }
     }
-    for (const overlay of overlays) {
+    for (const overlay of lineOverlays) {
       let series = overlaySeries.get(overlay.key);
       const options = {
         color: overlay.color,
@@ -1195,8 +1312,27 @@
     }
   }
 
+  function handleChartClick(param: { time?: Time; point?: { x: number; y: number } }) {
+    if (!onCandleClick || param.time === undefined) return;
+    const clickedKey = String(param.time);
+    const matched = candles.find((item) => String(chartTime(item)) === clickedKey);
+    if (!matched) return;
+    const coordPrice =
+      param.point && candleSeries ? candleSeries.coordinateToPrice(param.point.y) : null;
+    const price =
+      typeof coordPrice === 'number' && Number.isFinite(coordPrice) && coordPrice > 0
+        ? coordPrice
+        : matched.close;
+    onCandleClick({ candle: matched, price });
+  }
+
   function syncMarkers() {
-    markerPlugin?.setMarkers(markers.map((item) => toSeriesMarker(item)));
+    const items = markers.map((item) => toSeriesMarker(item));
+    items.sort((a, b) => {
+      if (typeof a.time === 'number' && typeof b.time === 'number') return a.time - b.time;
+      return String(a.time).localeCompare(String(b.time));
+    });
+    markerPlugin?.setMarkers(items);
   }
 
   function toSeriesMarker(item: ChartMarker): SeriesMarker<ChartTime> {
@@ -1298,10 +1434,11 @@
 </script>
 
 <div
-  class="chart-shell"
+  class="chart-outer"
   class:fill-height={fillHeight}
   style={`${fillHeight ? `min-height:${height}px;` : `height:${height}px;`}--candle-text-up:${activeColors.textUp};--candle-text-down:${activeColors.textDown};--candle-border-up:rgba(${activeColors.upRgb}, 0.36);--candle-border-down:rgba(${activeColors.downRgb}, 0.36);--candle-badge-up:${activeColors.badgeTextUp};--candle-badge-down:${activeColors.badgeTextDown};--vp-up-rgb:${activeColors.upRgb};--vp-down-rgb:${activeColors.downRgb}`}
 >
+<div class="chart-shell">
   <div bind:this={container} class="chart"></div>
   {#if sessionStats}
     <div class="chart-stats">
@@ -1382,26 +1519,17 @@
       昨收 {formatChartPrice(sessionReference?.previousClose ?? 0)}
     </div>
   {/if}
-  {#each lineTagGeometries as tag (tag.key)}
+  {#each rangeBoxGeometries as box (box.key)}
     <div
-      class="line-tag"
-      style={`left:${tag.x}px;top:${tag.y}px;background:${tag.color};color:${tag.textColor};--tag-bg:${tag.color}`}
-    >
-      {tag.text}
-    </div>
+      class="range-box-overlay"
+      style={`left:${box.left}px;top:${box.top}px;width:${box.width}px;height:${box.height}px;background:${box.fill};border-color:${box.border}`}
+    ></div>
   {/each}
   {#if vpPocGeometry}
     <div
       class="vp-poc-line"
       style={`top:${vpPocGeometry.y}px;width:${vpPocGeometry.plotRight}px`}
     ></div>
-    <div
-      class="vp-poc-tag"
-      style={`top:${vpPocGeometry.y}px;left:${Math.max(4, vpPocGeometry.plotRight - 2)}px`}
-      title={`可见区间最大成交密集成交价位 POC ${formatChartPrice(vpPocGeometry.price)}`}
-    >
-      POC {formatChartPrice(vpPocGeometry.price)}
-    </div>
   {/if}
   {#each vpBarGeometries as bar (bar.index)}
     <div
@@ -1450,19 +1578,59 @@
     </div>
   {/if}
 </div>
+{#if lineTagGeometries.length > 0 || (vpPocGeometry && vpPocTagY !== null)}
+  <div class="line-tag-rail" aria-label="价位标签栏">
+    {#if vpPocGeometry && vpPocTagY !== null}
+      <div
+        class="vp-poc-tag rail"
+        style={`top:${vpPocTagY}px`}
+        title={`可见区间最大成交密集成交价位 POC ${formatChartPrice(vpPocGeometry.price)}`}
+      >
+        POC {formatChartPrice(vpPocGeometry.price)}
+      </div>
+    {/if}
+    {#each lineTagGeometries as tag (tag.key)}
+      <div
+        class="line-tag"
+        style={`top:${tag.y}px;background:${tag.color};color:${tag.textColor};--tag-bg:${tag.color}`}
+        title={tag.text}
+      >
+        {tag.text}
+      </div>
+    {/each}
+  </div>
+{/if}
+</div>
 
 <style>
-  .chart-shell {
-    position: relative;
+  .chart-outer {
+    display: flex;
+    align-items: stretch;
     width: 100%;
     overflow: hidden;
     border: 1px solid rgba(148, 163, 184, 0.14);
     border-radius: 12px;
     background: #101418;
   }
-  .chart-shell.fill-height {
+  .chart-outer.fill-height {
     flex: 1 1 0;
     height: 100%;
+  }
+  .chart-shell {
+    position: relative;
+    flex: 1 1 0;
+    min-width: 0;
+    height: 100%;
+    overflow: hidden;
+  }
+  .line-tag-rail {
+    position: relative;
+    flex: 0 0 132px;
+    width: 132px;
+    height: 100%;
+    overflow: hidden;
+    border-left: 1px solid rgba(148, 163, 184, 0.14);
+    background: rgba(9, 13, 18, 0.94);
   }
   .chart {
     width: 100%;
@@ -1627,6 +1795,13 @@
     white-space: nowrap;
     pointer-events: auto;
   }
+  .vp-poc-tag.rail {
+    left: 6px;
+    right: 4px;
+    transform: translateY(-50%);
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 
   .latest-price-line {
     position: absolute;
@@ -1743,18 +1918,31 @@
     white-space: nowrap;
   }
 
+  .range-box-overlay {
+    position: absolute;
+    z-index: 1;
+    border: 1px dashed;
+    border-radius: 2px;
+    pointer-events: none;
+    box-sizing: border-box;
+  }
+
   .line-tag {
     position: absolute;
     z-index: 3;
-    transform: translate(-100%, -50%);
-    padding: 2px 7px 2px 8px;
+    left: 6px;
+    right: 4px;
+    transform: translateY(-50%);
+    padding: 2px 6px;
     border-radius: 3px;
     font-size: 10px;
     font-weight: 600;
-    line-height: 1.45;
+    line-height: 1.4;
     white-space: nowrap;
-    pointer-events: none;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    pointer-events: auto;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
   }
   .line-tag::before {
     content: '';

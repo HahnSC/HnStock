@@ -381,3 +381,15 @@ pub struct RealtimeEvent {
     pub intraday: Option<IntradayAnalysis>,
     pub payload: Option<Value>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TradeMark {
+    pub id: i64,
+    pub symbol: String,
+    pub side: String,
+    pub time_key: i64,
+    pub date: i64,
+    pub price: f64,
+    pub note: Option<String>,
+    pub created_at: i64,
+}

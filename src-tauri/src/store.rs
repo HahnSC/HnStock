@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::Mutex;
 
-use crate::models::{json_f64, json_i64, Candle, SectorFlowItem};
+use crate::models::{json_f64, json_i64, Candle, SectorFlowItem, TradeMark};
 
 pub struct SectorFlowSampleRow {
     pub sample_minute: i64,
@@ -78,6 +78,19 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS idx_sector_flow_samples_time
             ON sector_flow_samples(dimension, sample_minute);
+
+            CREATE TABLE IF NOT EXISTS trade_marks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                symbol TEXT NOT NULL,
+                side TEXT NOT NULL CHECK(side IN ('buy', 'sell')),
+                time_key INTEGER NOT NULL,
+                date INTEGER NOT NULL DEFAULT 0,
+                price REAL NOT NULL,
+                note TEXT,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_trade_marks_symbol_time
+            ON trade_marks(symbol, time_key);
             ",
         )
         .context("初始化 SQLite schema 失败")?;
@@ -430,6 +443,94 @@ impl Store {
     }
 }
 
+impl Store {
+    pub fn insert_trade_mark(
+        &self,
+        symbol: &str,
+        side: &str,
+        time_key: i64,
+        date: i64,
+        price: f64,
+        note: Option<&str>,
+    ) -> Result<TradeMark> {
+        let created_at = crate::auth::now_ms();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite 锁已损坏"))?;
+        let trimmed_note = note.map(str::trim).filter(|s| !s.is_empty());
+        conn.execute(
+            "INSERT INTO trade_marks (symbol, side, time_key, date, price, note, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            (
+                symbol,
+                side,
+                time_key,
+                date,
+                price,
+                trimmed_note,
+                created_at,
+            ),
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(TradeMark {
+            id,
+            symbol: symbol.to_string(),
+            side: side.to_string(),
+            time_key,
+            date,
+            price,
+            note: trimmed_note.map(str::to_string),
+            created_at,
+        })
+    }
+
+    pub fn load_trade_marks(&self, symbol: &str) -> Result<Vec<TradeMark>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite 锁已损坏"))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, symbol, side, time_key, date, price, note, created_at
+             FROM trade_marks
+             WHERE symbol = ?1
+             ORDER BY time_key ASC, id ASC",
+        )?;
+        let rows = stmt.query_map((symbol,), |row| {
+            Ok(TradeMark {
+                id: row.get(0)?,
+                symbol: row.get(1)?,
+                side: row.get(2)?,
+                time_key: row.get(3)?,
+                date: row.get(4)?,
+                price: row.get(5)?,
+                note: row.get(6)?,
+                created_at: row.get(7)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("读取买卖标记失败")
+    }
+
+    pub fn delete_trade_mark(&self, id: i64) -> Result<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite 锁已损坏"))?;
+        let changed = conn.execute("DELETE FROM trade_marks WHERE id = ?1", (id,))?;
+        Ok(changed > 0)
+    }
+
+    pub fn clear_trade_marks(&self, symbol: &str) -> Result<usize> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite 锁已损坏"))?;
+        let changed = conn.execute("DELETE FROM trade_marks WHERE symbol = ?1", (symbol,))?;
+        Ok(changed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -591,6 +692,45 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].code, "new_qczz");
         assert_eq!(rows[0].net_inflow, 456.0);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+    }
+
+    #[test]
+    fn trade_marks_crud_roundtrips() {
+        let path = std::env::temp_dir().join(format!(
+            "hnstockview-marks-{}-{}.db",
+            std::process::id(),
+            crate::auth::now_ms()
+        ));
+        let store = Store::open(&path).expect("open store");
+        let buy = store
+            .insert_trade_mark("SH.588170", "buy", 1_710_000_000_000, 20261225, 1.234, None)
+            .expect("insert buy");
+        let sell = store
+            .insert_trade_mark(
+                "SH.588170",
+                "sell",
+                1_710_000_300_000,
+                20261225,
+                1.298,
+                Some("TP"),
+            )
+            .expect("insert sell");
+        let marks = store.load_trade_marks("SH.588170").expect("load");
+        assert_eq!(marks.len(), 2);
+        assert_eq!(marks[0].id, buy.id);
+        assert_eq!(marks[0].side, "buy");
+        assert_eq!(marks[1].id, sell.id);
+        assert_eq!(marks[1].note.as_deref(), Some("TP"));
+        assert!(store.delete_trade_mark(buy.id).expect("delete"));
+        assert_eq!(store.load_trade_marks("SH.588170").expect("load").len(), 1);
+        assert_eq!(store.clear_trade_marks("SH.588170").expect("clear"), 1);
+        assert!(store
+            .load_trade_marks("SH.588170")
+            .expect("load")
+            .is_empty());
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("db-shm"));
         let _ = std::fs::remove_file(path.with_extension("db-wal"));

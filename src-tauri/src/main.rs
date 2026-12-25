@@ -1,3 +1,4 @@
+mod agy_cli;
 mod analysis;
 mod auth;
 mod futu;
@@ -15,11 +16,12 @@ use analysis::{
 };
 use auth::{now_ms, AuthManager};
 use futu::{normalize_symbol, parse_candles, FutuClient};
+use local_api::ActiveUiContext;
 use models::{json_f64, json_i64};
 use models::{
     AnalysisPayload, AuthStatus, Candle, MarketIndicesResponse, OrderBookLevel, OrderBookSnapshot,
     RtTick, SectorFlowDetail, SectorFlowResponse, SectorFlowSeriesLine, SectorFlowSeriesPoint,
-    SectorFlowSeriesResponse,
+    SectorFlowSeriesResponse, TradeMark,
 };
 use quant::analyze_quant_for_symbol;
 use realtime::RealtimeManager;
@@ -29,6 +31,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use store::Store;
 use tauri::{Manager, State};
+use tokio::sync::RwLock;
 
 struct AppState {
     auth: Arc<AuthManager>,
@@ -36,6 +39,7 @@ struct AppState {
     store: Arc<Store>,
     realtime: Arc<RealtimeManager>,
     sectorflow: SectorFlowClient,
+    active_context: Arc<RwLock<ActiveUiContext>>,
 }
 
 #[tauri::command]
@@ -63,8 +67,133 @@ async fn clear_auth(state: State<'_, AppState>) -> Result<AuthStatus, String> {
 }
 
 #[tauri::command]
+async fn check_agy_cli(custom_path: Option<String>) -> Result<agy_cli::AgyCliStatus, String> {
+    tokio::task::spawn_blocking(move || agy_cli::check_cli(custom_path.as_deref()))
+        .await
+        .map_err(|e| format!("检查 agy CLI 失败: {e}"))
+}
+
+#[tauri::command]
+async fn list_agy_models(
+    custom_path: Option<String>,
+) -> Result<Vec<agy_cli::AgyModelOption>, String> {
+    tokio::task::spawn_blocking(move || agy_cli::list_models(custom_path.as_deref()))
+        .await
+        .map_err(|e| format!("读取 agy 模型列表失败: {e}"))?
+}
+
+#[tauri::command]
+async fn run_agy_analysis(
+    prompt: String,
+    custom_path: Option<String>,
+    model: Option<String>,
+) -> Result<agy_cli::AgyAnalysisResult, String> {
+    if prompt.trim().is_empty() {
+        return Err("分析提示词为空".to_string());
+    }
+    tokio::task::spawn_blocking(move || {
+        agy_cli::run_analysis(&prompt, custom_path.as_deref(), model.as_deref())
+    })
+    .await
+    .map_err(|e| format!("调用 agy CLI 失败: {e}"))
+}
+
+#[tauri::command]
 fn normalize_security_symbol(input: String) -> String {
     normalize_symbol(&input)
+}
+
+#[tauri::command]
+async fn set_active_symbol(
+    symbol: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    let normalized = symbol
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| normalize_symbol(&s));
+    let mut guard = state.active_context.write().await;
+    guard.symbol = normalized.clone();
+    guard.updated_at = now_ms();
+    Ok(normalized)
+}
+
+#[tauri::command]
+async fn set_active_context(
+    symbol: Option<String>,
+    timeframe: Option<String>,
+    ktype: Option<i32>,
+    anchor_mode: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<ActiveUiContext, String> {
+    let normalized = symbol
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| normalize_symbol(&s));
+    let mut guard = state.active_context.write().await;
+    guard.symbol = normalized;
+    if timeframe.is_some() {
+        guard.timeframe = timeframe;
+    }
+    if ktype.is_some() {
+        guard.ktype = ktype;
+    }
+    if anchor_mode.is_some() {
+        guard.anchor_mode = anchor_mode;
+    }
+    guard.updated_at = now_ms();
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+fn load_trade_marks(
+    input_symbol: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<TradeMark>, String> {
+    let symbol = normalize_symbol(&input_symbol);
+    state.store.load_trade_marks(&symbol).map_err(error_string)
+}
+
+#[tauri::command]
+fn add_trade_mark(
+    input_symbol: String,
+    side: String,
+    time_key: i64,
+    date: i64,
+    price: f64,
+    note: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<TradeMark, String> {
+    let normalized_side = side.trim().to_ascii_lowercase();
+    if normalized_side != "buy" && normalized_side != "sell" {
+        return Err(format!("不支持的标记方向 {side}"));
+    }
+    if time_key <= 0 || !price.is_finite() || price <= 0.0 {
+        return Err("标记时间或价格无效".to_string());
+    }
+    let symbol = normalize_symbol(&input_symbol);
+    state
+        .store
+        .insert_trade_mark(
+            &symbol,
+            &normalized_side,
+            time_key,
+            date,
+            price,
+            note.as_deref(),
+        )
+        .map_err(error_string)
+}
+
+#[tauri::command]
+fn delete_trade_mark(id: i64, state: State<'_, AppState>) -> Result<bool, String> {
+    state.store.delete_trade_mark(id).map_err(error_string)
+}
+
+#[tauri::command]
+fn clear_trade_marks(input_symbol: String, state: State<'_, AppState>) -> Result<usize, String> {
+    let symbol = normalize_symbol(&input_symbol);
+    state.store.clear_trade_marks(&symbol).map_err(error_string)
 }
 
 #[tauri::command]
@@ -543,6 +672,11 @@ async fn load_symbol_analysis(
     let _ = state.store.insert_candles(&symbol, 4, &monthly_candles);
     let _ = state.store.insert_candles(&symbol, 2, &daily_candles);
     let _ = state.store.insert_candles(&symbol, 6, &minute_candles);
+    {
+        let mut guard = state.active_context.write().await;
+        guard.symbol = Some(symbol.clone());
+        guard.updated_at = now_ms();
+    }
 
     let mut capital_errors = Vec::new();
     let flow_value = match flow_result {
@@ -645,6 +779,11 @@ async fn start_realtime(
     app: tauri::AppHandle,
 ) -> Result<(), String> {
     let symbol = normalize_symbol(&input_symbol);
+    {
+        let mut guard = state.active_context.write().await;
+        guard.symbol = Some(symbol.clone());
+        guard.updated_at = now_ms();
+    }
     state
         .realtime
         .start(app, state.futu.clone(), Arc::clone(&state.store), symbol)
@@ -703,10 +842,12 @@ fn main() {
             tauri::async_runtime::spawn(async move {
                 run_sector_flow_sampler(sampler_client, sampler_store).await;
             });
+            let active_context = Arc::new(RwLock::new(ActiveUiContext::default()));
             let api_store = Arc::clone(&store);
             let api_sectorflow = sectorflow.clone();
+            let api_active_context = Arc::clone(&active_context);
             tauri::async_runtime::spawn(async move {
-                local_api::run_local_api(api_store, api_sectorflow).await;
+                local_api::run_local_api(api_store, api_sectorflow, api_active_context).await;
             });
             let futu = FutuClient::new(http, Arc::clone(&auth));
             app.manage(AppState {
@@ -715,6 +856,7 @@ fn main() {
                 store,
                 realtime: Arc::new(RealtimeManager::default()),
                 sectorflow,
+                active_context,
             });
             Ok(())
         })
@@ -724,6 +866,15 @@ fn main() {
             set_manual_token,
             clear_auth,
             normalize_security_symbol,
+            set_active_symbol,
+            set_active_context,
+            check_agy_cli,
+            list_agy_models,
+            run_agy_analysis,
+            load_trade_marks,
+            add_trade_mark,
+            delete_trade_mark,
+            clear_trade_marks,
             load_sector_flows,
             load_market_indices,
             load_sector_flow_detail,

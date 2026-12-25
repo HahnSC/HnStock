@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "HnStockView",
+  "productName": "HnStock",
   "version": "0.1.11",
   "identifier": "com.hnstockview.desktop",
   "build": {
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "HnStockView",
+        "title": "HnStock",
         "width": 1440,
         "height": 920,
         "minWidth": 1120,

@@ -17,6 +17,115 @@ export function normalizeSecuritySymbol(input: string): Promise<string> {
   return invoke<string>('normalize_security_symbol', { input });
 }
 
+export function setActiveSymbol(symbol: string | null): Promise<string | null> {
+  if (!inTauriRuntime()) return Promise.resolve(symbol);
+  return invoke<string | null>('set_active_symbol', { symbol });
+}
+
+export function setActiveContext(params: {
+  symbol: string | null;
+  timeframe: string | null;
+  ktype: number | null;
+  anchorMode: string | null;
+}): Promise<unknown> {
+  if (!inTauriRuntime()) return Promise.resolve(params);
+  return invoke('set_active_context', {
+    symbol: params.symbol,
+    timeframe: params.timeframe,
+    ktype: params.ktype,
+    anchorMode: params.anchorMode
+  });
+}
+
+export interface AgyCliStatus {
+  available: boolean;
+  path: string | null;
+  version: string | null;
+  error: string | null;
+}
+
+export interface AgyModelOption {
+  id: string;
+  label: string;
+}
+
+export interface AgyAnalysisResult {
+  ok: boolean;
+  cli_path: string;
+  model: string | null;
+  duration_ms: number;
+  output: string;
+  error: string | null;
+}
+
+export function checkAgyCli(customPath?: string | null): Promise<AgyCliStatus> {
+  if (!inTauriRuntime()) {
+    return Promise.resolve({
+      available: false,
+      path: null,
+      version: null,
+      error: '浏览器预览模式不支持调用本地 agy CLI'
+    });
+  }
+  return invoke<AgyCliStatus>('check_agy_cli', {
+    customPath: customPath?.trim() ? customPath.trim() : null
+  });
+}
+
+export function listAgyModels(customPath?: string | null): Promise<AgyModelOption[]> {
+  if (!inTauriRuntime()) return Promise.resolve([]);
+  return invoke<AgyModelOption[]>('list_agy_models', {
+    customPath: customPath?.trim() ? customPath.trim() : null
+  });
+}
+
+export function runAgyAnalysis(
+  prompt: string,
+  customPath?: string | null,
+  model?: string | null
+): Promise<AgyAnalysisResult> {
+  requireTauri();
+  return invoke<AgyAnalysisResult>('run_agy_analysis', {
+    prompt,
+    customPath: customPath?.trim() ? customPath.trim() : null,
+    model: model?.trim() ? model.trim() : null
+  });
+}
+
+export function loadTradeMarks(inputSymbol: string): Promise<import('./types').TradeMark[]> {
+  if (!inTauriRuntime()) return Promise.resolve([]);
+  return invoke<import('./types').TradeMark[]>('load_trade_marks', { inputSymbol });
+}
+
+export function addTradeMark(
+  inputSymbol: string,
+  side: import('./types').TradeMarkSide,
+  timeKey: number,
+  date: number,
+  price: number,
+  note?: string | null
+): Promise<import('./types').TradeMark> {
+  requireTauri();
+  return invoke<import('./types').TradeMark>('add_trade_mark', {
+    inputSymbol,
+    side,
+    timeKey,
+    date,
+    price,
+    note: note ?? null
+  });
+}
+
+export function deleteTradeMark(id: number): Promise<boolean> {
+  requireTauri();
+  return invoke<boolean>('delete_trade_mark', { id });
+}
+
+export function clearTradeMarks(inputSymbol: string): Promise<number> {
+  requireTauri();
+  return invoke<number>('clear_trade_marks', { inputSymbol });
+}
+
 export function getAuthStatus(): Promise<AuthStatus> {
   if (!inTauriRuntime()) {
     return Promise.resolve({
